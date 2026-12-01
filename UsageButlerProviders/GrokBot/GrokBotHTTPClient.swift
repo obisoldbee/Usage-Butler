@@ -23,7 +23,8 @@ public struct EphemeralGrokBotHTTPTransport: GrokBotHTTPTransport {
         configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
         configuration.urlCache = nil; configuration.urlCredentialStorage = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.timeoutIntervalForRequest = 5; configuration.timeoutIntervalForResource = 5
+        configuration.timeoutIntervalForRequest = GrokBotHTTPClient.requestTimeout
+        configuration.timeoutIntervalForResource = GrokBotHTTPClient.requestTimeout
         let session = URLSession(configuration: configuration, delegate: RejectGrokBotRedirects(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         return try await withTaskCancellationHandler {
@@ -43,6 +44,7 @@ public struct EphemeralGrokBotHTTPTransport: GrokBotHTTPTransport {
 }
 
 public struct GrokBotHTTPClient: Sendable {
+    static let requestTimeout: TimeInterval = 30
     public enum Endpoint: String, Sendable {
         case identity = "/api/auth/me", sand = "/api/dashboard/get-sand-usage-status", shared = "/api/dashboard/v2/usage-status"
         var url: URL { URL(string: "https://cursor.com" + rawValue + (self == .shared ? "?scope=user" : ""))! }
@@ -60,7 +62,7 @@ public struct GrokBotHTTPClient: Sendable {
     func fetch(_ endpoint: Endpoint, session: CursorReadOnlySession) async throws -> Data {
         var request = URLRequest(url: endpoint.url)
         request.httpMethod = endpoint == .sand ? "POST" : "GET"
-        request.timeoutInterval = 5
+        request.timeoutInterval = Self.requestTimeout
         request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(session.cookie, forHTTPHeaderField: "Cookie")

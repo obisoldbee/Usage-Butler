@@ -176,7 +176,26 @@ public actor LarkCLIQuotaAlertNotifier: QuotaAlertNotifier {
             return .failure(Self.destinationMissing)
         }
 
-        let text = ([payload.title] + payload.bodyLines + ["-- 额度管家 Usage-Butler"])
+        return await transmit(payload, to: chatID)
+    }
+
+    public func deliver(_ payload: QuotaAlertPayload, retryAllowed: @escaping @Sendable () async -> Bool) async -> QuotaAlertAttempt {
+        guard let chatID = chatIDProvider().flatMap(LarkQuotaAlertConfiguration.validatedChatID) else {
+            return .init(.failure(Self.destinationMissing), count: 0)
+        }
+        let first = await transmit(payload, to: chatID)
+        // Only an explicit negative acknowledgement permits a single retry.
+        // Freeze the destination and never resend an ambiguous timeout/response.
+        if case let .failure(f) = first, f.diagnosticCode == Self.rejected.diagnosticCode,
+           await retryAllowed(), !Task.isCancelled,
+           chatIDProvider().flatMap(LarkQuotaAlertConfiguration.validatedChatID) == chatID {
+            return .init(await transmit(payload, to: chatID), count: 2)
+        }
+        return .init(first)
+    }
+
+    private func transmit(_ payload: QuotaAlertPayload, to chatID: String) async -> Result<Void, ProviderFailure> {
+        let text = ([payload.title] + payload.bodyLines)
             .joined(separator: "\n")
         let request = ChildProcessRequest(
             executableURL: executableURL,
@@ -204,9 +223,11 @@ public actor LarkCLIQuotaAlertNotifier: QuotaAlertNotifier {
             guard let envelope = try? JSONDecoder().decode(
                 Envelope.self,
                 from: output.standardOutput
-            ), envelope.ok else {
-                return .failure(Self.rejected)
+            ) else {
+                return .failure(ProviderFailure(code: .protocolViolation, retryClass: .never,
+                    userMessageKey: "quota.alert.lark.unconfirmed", diagnosticCode: "quotaAlert.lark.unconfirmed", recovery: nil))
             }
+            guard envelope.ok else { return .failure(Self.rejected) }
             return .success(())
         }
     }

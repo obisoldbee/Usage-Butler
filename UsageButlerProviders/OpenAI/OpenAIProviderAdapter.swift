@@ -328,6 +328,7 @@ public actor OpenAIProviderAdapter: ProviderAdapter {
         for failure: ProviderFailure,
         fallback: String
     ) -> String {
+        if failure.code == .serviceUnavailable, ProviderDiagnosticEvent.RPC(failure.diagnosticCode) != nil { return failure.diagnosticCode }
         let phaseTimeoutCodes: Set<String> = [
             "openai.transport.startup.timeout",
             "openai.transport.account.timeout",

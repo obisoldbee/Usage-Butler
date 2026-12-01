@@ -30,8 +30,10 @@ struct QuotaMetricPresentation {
     let valueText: String
     let progressFraction: Double?
     let detailText: String?
+    let hasDetails: Bool
 
     init(metric: Stage3QuotaMetricProjection, mode: QuotaDisplayMode) {
+        hasDetails = metric.resetEntitlements?.isEmpty == false || metric.detailText != nil
         guard case let .percent(raw, sourceDirection) = metric.value else {
             valueText = metric.displayValueText ?? Self.nonPercentText(metric.value)
             progressFraction = nil

@@ -36,6 +36,39 @@ final class QuotaDisplayModeTests: XCTestCase {
         }
     }
 
+    func testCountOnlyResetKeepsCountWithoutOfferingEmptyDetails() {
+        for details: [Stage3ResetEntitlementItem]? in [nil, []] {
+            let row = Stage3QuotaMetricProjection(id: "count-only", title: "重置权益",
+                value: .entitlement(availableCount: 1), resetEntitlements: details)
+            let presentation = QuotaMetricPresentation(metric: row, mode: .source)
+            XCTAssertEqual(presentation.valueText, "可用 1 次")
+            XCTAssertFalse(presentation.hasDetails)
+            XCTAssertNil(presentation.detailText)
+            XCTAssertEqual(row.resetEntitlements, details)
+        }
+    }
+
+    func testRealResetDetailsKeepDatesAndRemainExpandableInEveryDisplayMode() {
+        let expiry = Date(timeIntervalSince1970: 1_794_008_046)
+        let items = [Stage3ResetEntitlementItem(id: "dated", title: "Full reset", expiresAt: expiry),
+                     Stage3ResetEntitlementItem(id: "unknown", title: "Full reset", expiresAt: nil)]
+        let event = Stage3TimeEvent(kind: .entitlementExpiry, occursAt: expiry, style: .absoluteDateTime)
+        let row = Stage3QuotaMetricProjection(id: "actual-details", title: "Full reset",
+            value: .entitlement(availableCount: 2), event: event, resetEntitlements: items)
+        for mode in QuotaDisplayMode.allCases {
+            let presentation = QuotaMetricPresentation(metric: row, mode: mode)
+            XCTAssertTrue(presentation.hasDetails)
+            XCTAssertEqual(presentation.valueText, "可用 2 次")
+            XCTAssertEqual(row.resetEntitlements, items)
+            XCTAssertEqual(row.event, event)
+        }
+    }
+
+    func testPlainQuotaHasNoDisclosureWithoutDetails() {
+        let row = metric(21, .used)
+        XCTAssertFalse(QuotaMetricPresentation(metric: row, mode: .source).hasDetails)
+    }
+
     func testPreferencePersistsAcrossSeparateDefaultsInstancesAndInvalidTypes() throws {
         let suite = "io.github.obisoldbee.UsageButler.Tests.QuotaDisplay." + UUID().uuidString
         let first = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -95,6 +128,7 @@ final class QuotaDisplayModeTests: XCTestCase {
             state = ProviderReducer.reduce(state: state, event: .refreshSucceeded(data), now: now)
             let row = try XCTUnwrap(LiveProviderProjectionMapper.map(state, now: now).products.first?.metrics.first)
             XCTAssertEqual(QuotaMetricPresentation(metric: row, mode: .remaining).valueText, remaining)
+            XCTAssertTrue(QuotaMetricPresentation(metric: row, mode: .remaining).hasDetails)
             XCTAssertTrue(QuotaMetricPresentation(metric: row, mode: .remaining).detailText!.contains(row.detailText!))
             XCTAssertTrue(row.detailText!.contains("本月额外用量 US$12.34"))
             XCTAssertEqual(state.lastGood, data)

@@ -26,6 +26,7 @@ public actor QuotaAlertService {
     }
 
     private let channels: [QuotaAlertChannel]
+    private let unavailableChannels: [String]
     private let markerStore: any QuotaAlertMarkerStore
     private let isAlertsEnabled: @Sendable () -> Bool
     private let logger = Logger(
@@ -41,8 +42,10 @@ public actor QuotaAlertService {
     public init(
         channels: [QuotaAlertChannel],
         markerStore: any QuotaAlertMarkerStore,
+        unavailableChannels: [String] = [],
         isAlertsEnabled: @escaping @Sendable () -> Bool
     ) {
+        self.unavailableChannels = unavailableChannels
         self.channels = channels
         self.markerStore = markerStore
         self.isAlertsEnabled = isAlertsEnabled
@@ -75,18 +78,13 @@ public actor QuotaAlertService {
     /// deduplicated by `lastGood.fetchedAt`, so gate-only or failure-only
     /// re-projections never re-evaluate the same data.
     public func receive(_ projection: ProviderProjection) async {
-        guard !isStopped, projection.isEnabled else { return }
-        guard let snapshot = projection.state.lastGood else { return }
-
-        let providerID = snapshot.providerID
-        guard lastEvaluatedFetchedAt[providerID] != snapshot.fetchedAt else {
-            return
+        guard !isStopped else { return }
+        let providerID = projection.state.id
+        let snapshot = projection.state.lastGood
+        if projection.isEnabled {
+            guard let snapshot, lastEvaluatedFetchedAt[providerID].map({ $0 < snapshot.fetchedAt }) ?? true else { return }
         }
-        lastEvaluatedFetchedAt[providerID] = snapshot.fetchedAt
 
-        // Startup rule: a fresh exhaustion still alerts when it has no marker.
-        // The OpenAI weekly reset detector separately treats its first valid
-        // sample as a baseline, never as proof that a transition just happened.
         if markers == nil {
             let loadTask = markerLoadTask ?? Task { [markerStore] in
                 await markerStore.loadMarkers()
@@ -103,135 +101,108 @@ public actor QuotaAlertService {
         }
         guard !isStopped, var currentMarkers = markers else { return }
 
-        let statuses = QuotaExhaustionEvaluator.statuses(in: snapshot)
-        let outcome = QuotaExhaustionTracker.consume(
-            statuses: statuses,
-            into: &currentMarkers
-        )
-        let observedResets = OpenAIWeeklyResetTracker.consume(
-            data: snapshot,
-            into: &currentMarkers
-        )
-        if currentMarkers != markers {
-            markers = currentMarkers
-            // Publish before awaiting, then serialize saves: the store's own
-            // actor may suspend inside saveMarkers and complete writes out of
-            // order. Each accepted map must persist after its predecessor.
-            let previousSave = markerSaveTask
-            let saveTask = Task { [markerStore, currentMarkers] in
-                await previousSave?.value
-                await markerStore.saveMarkers(currentMarkers)
+        guard projection.isEnabled else {
+            lastEvaluatedFetchedAt[providerID] = nil
+            QuotaWindowObservation.clear(providerID, in: &currentMarkers)
+            if currentMarkers != markers { await persist(currentMarkers) }
+            return
+        }
+        guard let snapshot, snapshot.providerID == providerID,
+              lastEvaluatedFetchedAt[providerID].map({ $0 < snapshot.fetchedAt }) ?? true else { return }
+        let statuses = QuotaWindowObservation.actionable(snapshot)
+        guard !statuses.isEmpty else { return }
+        let timeKey = "quota-last-read|" + providerID.rawValue
+        guard currentMarkers[timeKey].flatMap(Double.init).map({ $0 < snapshot.fetchedAt.timeIntervalSince1970 }) ?? true else { return }
+        lastEvaluatedFetchedAt[providerID] = snapshot.fetchedAt
+        QuotaWindowObservation.bindScope(snapshot, into: &currentMarkers)
+        currentMarkers[timeKey] = String(snapshot.fetchedAt.timeIntervalSince1970)
+        let prior = currentMarkers
+        let outcome = QuotaExhaustionTracker.consume(statuses: statuses, observedAt: snapshot.fetchedAt, into: &currentMarkers)
+        let direct = OpenAIWeeklyResetTracker.consume(data: snapshot, into: &currentMarkers)
+            + QuotaWindowObservation.consume(snapshot, statuses: statuses, into: &currentMarkers)
+        let exhaustedKeys = Set(outcome.freshExhaustions.map(\.metricKey))
+        let recoveredKeys = Set(outcome.recoveries.map(\.metricKey))
+        let resets = direct.filter { s in
+            // A refill before an unchanged, still-future boundary proves
+            // usability, not a new period (for example a manual Codex refill).
+            guard providerID != .miniMax, recoveredKeys.contains(s.metricKey), let previous = prior[s.metricKey],
+                  let old = QuotaExhaustionTracker.resetTimestamp(from: previous),
+                  let status = statuses.first(where: { $0.metricKey == s.metricKey }) else { return true }
+            return !(snapshot.fetchedAt.timeIntervalSince1970 < old
+                && QuotaExhaustionTracker.isSameCycle(previous, status.cycleKey))
+        }
+        let resetKeys = Set(resets.map(\.metricKey))
+        let groups: [(QuotaAlertKind, [QuotaMetricStatus])] = [
+            (.exhausted, statuses.filter { exhaustedKeys.contains($0.metricKey) }),
+            (.reset, resets),
+            // MiniMax window refills are announced only by the qualified
+            // general reset above. Video and same-window refills stay silent.
+            (.recovered, providerID == .miniMax ? [] : outcome.recoveries.filter { !resetKeys.contains($0.metricKey) })
+        ]
+        var jobs: [(UUID, QuotaAlertPayload)] = []
+        if isAlertsEnabled() {
+            var history = QuotaAlertReceipt.history(in: currentMarkers)
+            for (kind, values) in groups where !values.isEmpty {
+                let payload = QuotaAlertMessage.make(kind, values, data: snapshot)
+                let id = UUID()
+                var planned = Dictionary(uniqueKeysWithValues: channels.map {
+                    ($0.id, QuotaAlertReceipt.Channel(state: .unconfirmed, attempts: 0))
+                })
+                for missing in unavailableChannels { planned[missing] = .init(state: .unavailable, attempts: 0) }
+                history.insert(.init(id: id, timestamp: snapshot.fetchedAt, title: payload.title, channels: planned), at: 0)
+                jobs.append((id, payload))
             }
-            markerSaveTask = saveTask
-            await saveTask.value
+            if !jobs.isEmpty { QuotaAlertReceipt.write(history, into: &currentMarkers) }
         }
-        guard !isStopped else { return }
-
-        var payloads: [(kind: String, payload: QuotaAlertPayload)] = []
-        if !outcome.freshExhaustions.isEmpty {
-            payloads.append(
-                (
-                    "exhaustion",
-                    Self.payload(providerID: providerID, findings: outcome.freshExhaustions)
-                )
-            )
-        }
-        let observedResetKeys = Set(observedResets.map(\.metricKey))
-        let resetStatuses = outcome.recoveries.filter {
-            !observedResetKeys.contains($0.metricKey)
-        } + observedResets
-        if !resetStatuses.isEmpty {
-            payloads.append(
-                (
-                    observedResets.isEmpty ? "recovery" : "reset_observed",
-                    Self.recoveryPayload(providerID: providerID, statuses: resetStatuses)
-                )
-            )
-        }
-        guard !payloads.isEmpty, isAlertsEnabled() else { return }
-
-        for entry in payloads {
-            guard !isStopped else { return }
-            logger.info(
-                "quota_alert_dispatch kind=\(entry.kind, privacy: .public) provider=\(providerID.rawValue, privacy: .public) findings=\(entry.payload.bodyLines.count)"
-            )
-            await dispatch(entry.payload)
+        // Markers and the unsent receipt share one write. After an interruption
+        // an unconfirmed receipt stays visible but is never blindly replayed.
+        if currentMarkers != markers { await persist(currentMarkers) }
+        for (id, payload) in jobs {
+            guard canDeliver() else { return }
+            await dispatch(id, payload: payload)
         }
     }
 
-    private func dispatch(_ payload: QuotaAlertPayload) async {
-        let logger = self.logger
-        let channels = self.channels
-        await withTaskGroup(of: Void.self) { group in
+    private func canDeliver() -> Bool { !isStopped && isAlertsEnabled() }
+
+    private func persist(_ value: [String: String]) async {
+        markers = value
+        let previous = markerSaveTask
+        let task = Task { [markerStore] in
+            await previous?.value
+            await markerStore.saveMarkers(value)
+        }
+        markerSaveTask = task
+        await task.value
+    }
+
+    private func dispatch(_ id: UUID, payload: QuotaAlertPayload) async {
+        await withTaskGroup(of: (String, QuotaAlertAttempt).self) { group in
             for channel in channels {
                 group.addTask {
-                    switch await channel.notifier.send(payload) {
-                    case .success:
-                        logger.info(
-                            "quota_alert_delivery channel=\(channel.id, privacy: .public) outcome=delivered"
-                        )
-                    case let .failure(failure):
-                        let code = failure.code.rawValue
-                        let diagnostic = failure.diagnosticCode
-                        logger.error(
-                            "quota_alert_delivery channel=\(channel.id, privacy: .public) outcome=failed code=\(code, privacy: .public) diagnostic=\(diagnostic, privacy: .public)"
-                        )
-                    }
+                    (channel.id, await channel.notifier.deliver(payload, retryAllowed: { await self.canDeliver() }))
                 }
             }
-        }
-    }
-
-    private static func payload(
-        providerID: ProviderID,
-        findings: [QuotaExhaustionFinding]
-    ) -> QuotaAlertPayload {
-        let providerName = providerDisplayName(providerID)
-        let bodyLines = findings.map { finding in
-            var scope = finding.productLabel
-            if let windowLabel = finding.windowLabel {
-                scope += " · \(windowLabel)"
+            for await (channel, attempt) in group {
+                let state: QuotaAlertReceipt.State
+                switch attempt.result {
+                case .success: state = .accepted
+                case let .failure(f):
+                    switch f.diagnosticCode {
+                    case "quotaAlert.lark.ok_false", "quotaAlert.systemNotification.add_failed": state = .failed
+                    case "quotaAlert.lark.chat_id_missing": state = .unavailable
+                    case "quotaAlert.systemNotification.authorization_denied": state = .denied
+                    default: state = .unconfirmed
+                    }
+                }
+                logger.info("quota_alert_delivery event=\(id.uuidString, privacy: .public) channel=\(channel, privacy: .public) outcome=\(state.rawValue, privacy: .public) attempts=\(attempt.count)")
+                guard var value = markers else { continue }
+                var history = QuotaAlertReceipt.history(in: value)
+                guard let i = history.firstIndex(where: { $0.id == id }) else { continue }
+                history[i].channels[channel] = .init(state: state, attempts: attempt.count)
+                QuotaAlertReceipt.write(history, into: &value)
+                await persist(value)
             }
-            var line = "\(providerName) · \(scope)：\(finding.usageSummary)"
-            if let resetAt = finding.resetAt {
-                line += "（\(resetAt.formatted(date: .abbreviated, time: .shortened)) 重置）"
-            }
-            return line
-        }
-        return QuotaAlertPayload(title: "额度已用完", bodyLines: bodyLines)
-    }
-
-    /// The reset alert: a quota entered a new usable cycle, either after prior
-    /// exhaustion or through direct OpenAI weekly reset evidence. Windowed
-    /// metrics say 已重置; balances and entitlements say 已恢复.
-    private static func recoveryPayload(
-        providerID: ProviderID,
-        statuses: [QuotaMetricStatus]
-    ) -> QuotaAlertPayload {
-        let providerName = providerDisplayName(providerID)
-        let bodyLines = statuses.map { status in
-            var scope = status.productLabel
-            if let windowLabel = status.windowLabel {
-                scope += " · \(windowLabel)"
-            }
-            let verb = status.windowLabel == nil ? "已恢复" : "已重置"
-            var line = "\(providerName) · \(scope)：\(verb)，\(status.usageSummary)"
-            if let resetAt = status.resetAt, status.windowLabel != nil {
-                line += "（\(resetAt.formatted(date: .abbreviated, time: .shortened)) 重置）"
-            }
-            return line
-        }
-        return QuotaAlertPayload(title: statuses.allSatisfy { $0.windowLabel != nil } ? "额度已重置" : "额度已恢复", bodyLines: bodyLines)
-    }
-
-    /// Core cannot import the UI layer, so the provider display names are
-    /// mirrored here from `ProviderPresentation.displayName`.
-    private static func providerDisplayName(_ providerID: ProviderID) -> String {
-        switch providerID {
-        case .openAI: "OpenAI"
-        case .miniMax: "MiniMax"
-        case .ark: "火山方舟"
-        case .grokBot: "Grok"
         }
     }
 }

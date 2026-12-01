@@ -20,6 +20,19 @@ public protocol QuotaAlertNotifier: Actor {
     func prepare() async
 
     func send(_ payload: QuotaAlertPayload) async -> Result<Void, ProviderFailure>
+    func deliver(_ payload: QuotaAlertPayload, retryAllowed: @escaping @Sendable () async -> Bool) async -> QuotaAlertAttempt
+}
+
+public struct QuotaAlertAttempt: Sendable {
+    public let result: Result<Void, ProviderFailure>
+    public let count: Int
+    public init(_ result: Result<Void, ProviderFailure>, count: Int = 1) { self.result = result; self.count = count }
+}
+
+public extension QuotaAlertNotifier {
+    func deliver(_ payload: QuotaAlertPayload, retryAllowed: @escaping @Sendable () async -> Bool) async -> QuotaAlertAttempt {
+        .init(await send(payload))
+    }
 }
 
 /// Persists quota alert state across launches. Plain stable metric keys store

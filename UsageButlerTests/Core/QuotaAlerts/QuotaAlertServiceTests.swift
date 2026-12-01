@@ -52,6 +52,7 @@ final class QuotaAlertServiceTests: XCTestCase {
                                     occursAt: QuotaAlertFixture.resetDate.addingTimeInterval(7 * 24 * 3_600)
                                 )
                             ),
+                            asOf: fetchedAt,
                             value: .percent(
                                 DirectedPercent(sourceValue: 42, sourceDirection: .used)
                             )
@@ -98,17 +99,17 @@ final class QuotaAlertServiceTests: XCTestCase {
         XCTAssertEqual(systemPayloads, larkPayloads, "Both channels must receive the identical payload")
 
         let payload = systemPayloads[0]
-        XCTAssertEqual(payload.title, "额度已用完")
+        XCTAssertEqual(payload.title, "prod-1 周额度已用完")
         XCTAssertEqual(payload.bodyLines.count, 1)
         XCTAssertTrue(
-            payload.bodyLines[0].hasPrefix("火山方舟 · prod-1 · 每周：已用 100%（"),
-            "body line should carry provider, product, window, and usage, got: \(payload.bodyLines[0])"
+            payload.bodyLines[0].hasPrefix("下次重置 "),
+            "body should carry the next reset time, got: \(payload.bodyLines[0])"
         )
-        XCTAssertTrue(payload.bodyLines[0].hasSuffix(" 重置）"))
+        XCTAssertFalse(payload.bodyLines[0].contains("prod-1"))
 
         let stored = await store.stored
         XCTAssertEqual(
-            stored,
+            stored.filter { $0.key.hasPrefix("metric|") },
             ["metric|3:ark|6:prod-1|0:|3:m-1": "reset:\(QuotaAlertFixture.resetDate.timeIntervalSince1970)"]
         )
     }
@@ -153,7 +154,7 @@ final class QuotaAlertServiceTests: XCTestCase {
         let loadCount = await store.loadCount
         let stored = await store.stored
         XCTAssertEqual(loadCount, 1)
-        XCTAssertEqual(stored.count, 3, "Both exhaustions and the OpenAI weekly baseline survive")
+        XCTAssertEqual(stored.keys.filter { $0.hasPrefix("metric|") || $0.hasPrefix("openai-weekly-reset-observation|") }.count, 3, "Both exhaustions and the OpenAI weekly baseline survive")
         XCTAssertNotNil(stored["metric|3:ark|6:prod-1|0:|3:m-1"])
         XCTAssertEqual(stored.keys.filter { $0.hasPrefix("openai-weekly-reset-observation|") }.count, 1)
 
@@ -162,7 +163,7 @@ final class QuotaAlertServiceTests: XCTestCase {
             remainingPercent: 0, fetchedAt: date.addingTimeInterval(60), resetAt: resetAt
         ))
         let exhaustedPayloads = await notifier.payloads
-        XCTAssertEqual(exhaustedPayloads.map(\.title), ["额度已用完", "额度已用完"])
+        XCTAssertEqual(exhaustedPayloads.map(\.title).sorted(), ["Codex 周额度已用完", "prod-1 周额度已用完"])
 
         await service.receive(recoveredProjection(fetchedAt: resetAt))
         await service.receive(openAIWeeklyProjection(
@@ -177,7 +178,7 @@ final class QuotaAlertServiceTests: XCTestCase {
             resetAt: resetAt.addingTimeInterval(7 * 24 * 3_600)
         ))
         let payloads = await notifier.payloads
-        XCTAssertEqual(payloads.map(\.title), ["额度已用完", "额度已用完", "额度已重置", "额度已重置"])
+        XCTAssertEqual(payloads.suffix(2).map(\.title), ["prod-1 周额度已重置", "Codex 周额度已重置"])
         XCTAssertEqual(payloads.last?.bodyLines.count, 1)
         XCTAssertTrue(payloads.last?.bodyLines.first?.contains("剩余 99%") == true)
     }
@@ -207,7 +208,7 @@ final class QuotaAlertServiceTests: XCTestCase {
         let systemPayloads = await system.payloads
         let larkPayloads = await lark.payloads
         XCTAssertEqual(systemPayloads, larkPayloads)
-        XCTAssertEqual(systemPayloads.map(\.title), ["额度已重置"])
+        XCTAssertEqual(systemPayloads.map(\.title), ["Codex 周额度已重置"])
         XCTAssertEqual(systemPayloads.first?.bodyLines.count, 1)
         XCTAssertTrue(
             systemPayloads.first?.bodyLines.first?.contains("剩余 89%") == true
@@ -241,7 +242,7 @@ final class QuotaAlertServiceTests: XCTestCase {
         let maximumConcurrentSaves = await store.maximumConcurrentSaves
         let stored = await store.stored
         XCTAssertEqual(maximumConcurrentSaves, 1)
-        XCTAssertEqual(stored.count, 3)
+        XCTAssertEqual(stored.keys.filter { $0.hasPrefix("metric|") || $0.hasPrefix("openai-weekly-reset-observation|") }.count, 3)
         await service.shutdown()
 
         let relaunchedNotifier = systemNotifier
@@ -296,7 +297,7 @@ final class QuotaAlertServiceTests: XCTestCase {
         let payloads = await notifier.payloads
         let stored = await store.stored
         XCTAssertTrue(payloads.isEmpty)
-        XCTAssertEqual(stored.count, 1, "The already committed marker still finishes saving")
+        XCTAssertEqual(stored.keys.filter { $0.hasPrefix("metric|") }.count, 1, "The already committed marker still finishes saving")
     }
 
     func testStaleExhaustedCacheDoesNotAlertBeforeFreshHealthyRead() async {
@@ -318,7 +319,7 @@ final class QuotaAlertServiceTests: XCTestCase {
         let payloads = await notifier.payloads
         let saveCount = await store.saveCount
         XCTAssertTrue(payloads.isEmpty, "Old exhaustion must not invent a later recovery edge")
-        XCTAssertEqual(saveCount, 0)
+        XCTAssertLessThanOrEqual(saveCount, 1, "Only the fresh baseline may be persisted")
     }
 
     func testStaleHealthyCacheRetainsMarkersUntilFreshRecovery() async {
@@ -356,9 +357,9 @@ final class QuotaAlertServiceTests: XCTestCase {
         }
         let payloads = await notifier.payloads
         let recoveredMarkers = await store.stored
-        XCTAssertEqual(payloads.map(\.title), ["额度已恢复"], "Mixed recovery includes a balance without a reset window")
+        XCTAssertEqual(payloads.map(\.title), ["火山方舟 3 项额度已恢复"], "Mixed recovery includes a balance without a reset window")
         XCTAssertEqual(payloads.first?.bodyLines.count, 3)
-        XCTAssertTrue(recoveredMarkers.isEmpty)
+        XCTAssertTrue(recoveredMarkers.keys.allSatisfy { $0.hasPrefix("quota-") })
     }
 
     func testFreshPartialMetricAlertsAndRecoversWhileRetainedNodesStaySilent() async {
@@ -396,9 +397,9 @@ final class QuotaAlertServiceTests: XCTestCase {
         }
 
         let payloads = await notifier.payloads
-        XCTAssertEqual(payloads.map(\.title), ["额度已用完", "额度已重置"])
+        XCTAssertEqual(payloads.map(\.title), ["prod-1 周额度已用完", "prod-1 周额度已恢复"])
         XCTAssertTrue(payloads.allSatisfy { $0.bodyLines.count == 1 })
-        XCTAssertTrue(payloads.allSatisfy { $0.bodyLines.first?.contains("prod-1 · 每周") == true })
+        XCTAssertTrue(payloads.allSatisfy { $0.title.hasPrefix("prod-1 周额度") })
     }
 
     func testLaterSnapshotStillExhaustedInSameCycleStaysSilent() async {
@@ -419,8 +420,8 @@ final class QuotaAlertServiceTests: XCTestCase {
         XCTAssertEqual(payloads.count, 1)
         let saveCountAfterSecond = await store.saveCount
         XCTAssertEqual(
-            saveCountAfterFirst, saveCountAfterSecond,
-            "Unchanged markers must not be re-persisted"
+            saveCountAfterFirst + 1, saveCountAfterSecond,
+            "A new read advances only the deduplication watermark"
         )
     }
 
@@ -440,12 +441,12 @@ final class QuotaAlertServiceTests: XCTestCase {
         let payloads = await system.payloads
         XCTAssertEqual(
             payloads.map(\.title),
-            ["额度已用完", "额度已重置", "额度已用完"],
+            ["prod-1 周额度已用完", "prod-1 周额度已恢复", "prod-1 周额度已用完"],
             "Exhaustion, its recovery, and the re-exhaustion each notify once"
         )
     }
 
-    func testRecoveryDispatchesResetPayloadToEveryChannelAndClearsMarker() async {
+    func testSameWindowRecoveryDispatchesRecoveryPayloadToEveryChannelAndClearsMarker() async {
         let system = systemNotifier
         let lark = FakeQuotaAlertNotifier(id: "lark")
         let store = FakeQuotaAlertMarkerStore()
@@ -467,16 +468,16 @@ final class QuotaAlertServiceTests: XCTestCase {
         XCTAssertEqual(systemPayloads, larkPayloads, "Both channels must receive the identical payloads")
 
         let reset = systemPayloads[1]
-        XCTAssertEqual(reset.title, "额度已重置")
+        XCTAssertEqual(reset.title, "prod-1 周额度已恢复")
         XCTAssertEqual(reset.bodyLines.count, 1)
         XCTAssertTrue(
-            reset.bodyLines[0].hasPrefix("火山方舟 · prod-1 · 每周：已重置，已用 42%（"),
-            "reset line should carry provider, product, window, and current usage, got: \(reset.bodyLines[0])"
+            reset.bodyLines[0].hasPrefix("剩余 58% · 下次重置 "),
+            "recovery line should carry the new remaining share, got: \(reset.bodyLines[0])"
         )
-        XCTAssertTrue(reset.bodyLines[0].hasSuffix(" 重置）"))
+        XCTAssertFalse(reset.bodyLines[0].contains("已恢复"))
 
         let stored = await store.stored
-        XCTAssertTrue(stored.isEmpty, "The recovery edge must consume the persisted marker")
+        XCTAssertTrue(stored.keys.allSatisfy { $0.hasPrefix("quota-") }, "The recovery edge must consume the persisted marker")
     }
 
     func testOpenAICodexWeeklyResetDoesNotRequirePriorExhaustion() async {
@@ -513,10 +514,10 @@ final class QuotaAlertServiceTests: XCTestCase {
         let larkPayloads = await lark.payloads
         XCTAssertEqual(systemPayloads, larkPayloads)
         XCTAssertEqual(systemPayloads.count, 1)
-        XCTAssertEqual(systemPayloads[0].title, "额度已重置")
+        XCTAssertEqual(systemPayloads[0].title, "Codex 周额度已重置")
         XCTAssertTrue(
             systemPayloads[0].bodyLines[0].hasPrefix(
-                "OpenAI · Codex · 每周：已重置，剩余 99%"
+                "剩余 99% · 下次重置 "
             )
         )
 
@@ -554,14 +555,9 @@ final class QuotaAlertServiceTests: XCTestCase {
         )
 
         let payloads = await system.payloads
-        XCTAssertEqual(payloads.map(\.title), ["额度已用完", "额度已重置"])
-        XCTAssertEqual(
-            payloads[1].bodyLines,
-            [
-                "OpenAI · Codex · 每周：已重置，剩余 99%（\(resetAt.addingTimeInterval(week).formatted(date: .abbreviated, time: .shortened)) 重置）"
-            ],
-            "The proactive reset status should replace the duplicate exhaustion recovery line"
-        )
+        XCTAssertEqual(payloads.map(\.title), ["Codex 周额度已用完", "Codex 周额度已重置"])
+        XCTAssertEqual(payloads[1].bodyLines.count, 1)
+        XCTAssertTrue(payloads[1].bodyLines[0].hasPrefix("剩余 99% · 下次重置 "))
     }
 
     func testOpenAIObservedResetWhileDisabledIsNotReplayedAfterRelaunch() async {
@@ -642,8 +638,8 @@ final class QuotaAlertServiceTests: XCTestCase {
         )
 
         let payloads = await system.payloads
-        XCTAssertEqual(payloads.map(\.title), ["额度已用完", "额度已用完"])
-        XCTAssertFalse(payloads.contains { $0.title == "额度已重置" })
+        XCTAssertEqual(payloads.map(\.title), ["Codex 周额度已用完", "Codex 周额度已用完"])
+        XCTAssertFalse(payloads.contains { $0.title.hasSuffix("已重置") })
     }
 
     func testRecoveryWithAlertsDisabledDropsMarkerWithoutDispatch() async {
@@ -666,12 +662,12 @@ final class QuotaAlertServiceTests: XCTestCase {
         XCTAssertTrue(payloads.isEmpty)
         let stored = await store.stored
         XCTAssertTrue(
-            stored.isEmpty,
+            stored.keys.allSatisfy { $0.hasPrefix("quota-window-v1|") || $0.hasPrefix("quota-last-read|") },
             "Markers stay maintained while disabled, so re-enabling later does not replay old edges"
         )
     }
 
-    func testStartupWithMarkerFromPreviousRunDispatchesResetOnce() async {
+    func testStartupWithLegacyMarkerDispatchesRecoveryOnce() async {
         let system = systemNotifier
         let store = FakeQuotaAlertMarkerStore(
             stored: [
@@ -692,7 +688,7 @@ final class QuotaAlertServiceTests: XCTestCase {
 
         let payloads = await system.payloads
         XCTAssertEqual(payloads.count, 1)
-        XCTAssertEqual(payloads[0].title, "额度已重置")
+        XCTAssertEqual(payloads[0].title, "prod-1 周额度已恢复")
     }
 
     func testDisabledSwitchSuppressesDispatchButStillPersistsMarkers() async {
@@ -709,7 +705,7 @@ final class QuotaAlertServiceTests: XCTestCase {
         let payloads = await system.payloads
         XCTAssertTrue(payloads.isEmpty)
         let stored = await store.stored
-        XCTAssertEqual(Array(stored.keys), ["metric|3:ark|6:prod-1|0:|3:m-1"])
+        XCTAssertEqual(stored.keys.filter { $0.hasPrefix("metric|") }, ["metric|3:ark|6:prod-1|0:|3:m-1"])
     }
 
     func testMarkerFromPreviousRunSilencesStartupSnapshot() async {
@@ -730,7 +726,7 @@ final class QuotaAlertServiceTests: XCTestCase {
         let payloads = await system.payloads
         XCTAssertTrue(payloads.isEmpty)
         let saveCount = await store.saveCount
-        XCTAssertEqual(saveCount, 0, "Nothing changed, so nothing should be persisted")
+        XCTAssertEqual(saveCount, 1, "Migrate the new window baseline without replaying the exhausted marker")
     }
 
     func testDisabledProviderProjectionIsIgnored() async {
@@ -799,8 +795,8 @@ final class QuotaAlertServiceTests: XCTestCase {
         let payloads = await system.payloads
         XCTAssertEqual(payloads.count, 1)
         XCTAssertEqual(payloads[0].bodyLines.count, 2)
-        XCTAssertTrue(payloads[0].bodyLines[0].contains("prod-1 · 每周"))
-        XCTAssertTrue(payloads[0].bodyLines[1].contains("prod-1 · 每月"))
+        XCTAssertTrue(payloads[0].bodyLines[0].contains("prod-1 周额度"))
+        XCTAssertTrue(payloads[0].bodyLines[1].contains("prod-1 月额度"))
     }
 
     func testProjectionWithoutSnapshotIsIgnored() async {

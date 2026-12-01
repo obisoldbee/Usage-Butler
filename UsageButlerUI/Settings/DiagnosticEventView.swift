@@ -9,6 +9,7 @@ struct DiagnosticEventView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("事件 \(event.id.uuidString) · 读取 \(event.attemptID.uuidString)")
                 Text("阶段 \(event.stage.rawValue) · 原因 \(event.reason.rawValue)")
+                if let rpc = event.rpc { Text("Codex RPC · \(rpc.phase.rawValue) · \(rpc.code)") }
                 if let version = event.cliVersion { Text("CLI \(version)") }
                 if let digest = event.executableSHA256 { Text("CLI SHA256 \(digest)") }
                 if let code = event.exitCode { Text("退出码 \(code)") }

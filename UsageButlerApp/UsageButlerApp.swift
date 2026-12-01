@@ -125,6 +125,7 @@ private struct UsageButlerSettingsScene: Scene {
         Settings {
             SettingsRootView(
                 model: runtime.menuModel,
+                antigravityRefresh: runtime.antigravityRefresh,
                 onQuit: runtime.quit
             )
             .background(SettingsWindowRegistration(bridge: runtime.settingsPresentation))

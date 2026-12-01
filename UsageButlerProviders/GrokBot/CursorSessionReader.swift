@@ -71,7 +71,7 @@ public struct CursorSQLiteSessionReader: CursorSessionReading {
             let isDB = path == database
             guard status.st_uid == getuid(), status.st_mode & 0o022 == 0,
                   status.st_mode & S_IFMT == (isDB ? S_IFREG : S_IFDIR),
-                  !isDB || (status.st_size > 0 && status.st_size <= 128 * 1024 * 1024) else {
+                  !isDB || status.st_size > 0 else {
                 throw GrokBotReadError.unsafeFile
             }
         }
@@ -103,6 +103,12 @@ public struct CursorSQLiteSessionReader: CursorSessionReading {
             guard let pointer else { return 1 }
             return DispatchTime.now().uptimeNanoseconds > pointer.assumingMemoryBound(to: UInt64.self).pointee ? 1 : 0
         }, deadline)
+        // Cursor also stores unrelated history here. Bound this connection's work,
+        // not the growing database: no mmap, a 2 MiB suggested page cache, and the
+        // independent row/SQL/deadline limits above. These pragmas are not persisted.
+        guard sqlite3_exec(db, "PRAGMA cache_size=-2048; PRAGMA mmap_size=0", nil, nil, nil) == SQLITE_OK else {
+            throw GrokBotReadError.databaseUnavailable
+        }
         var statement: OpaquePointer?
         // Fixed key, bounded output. A view or malformed DB cannot extend the query budget.
         guard sqlite3_prepare_v2(db, "SELECT value FROM ItemTable WHERE key = 'cursorAuth/accessToken' LIMIT 1", -1, &statement, nil) == SQLITE_OK else {

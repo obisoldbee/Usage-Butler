@@ -8,12 +8,14 @@ public struct MenuPanelRootView: View {
     private let activityMonitorState: ActivityMonitorActionState
     private let onOpenActivityMonitor: () -> Void
     private let onOpenSettingsFallback: () -> Void
+    private let antigravityRefresh: AntigravityQuotaRefresh?
 
     public init(
         model: MenuPanelViewModel,
         activityMonitorState: ActivityMonitorActionState,
         onOpenActivityMonitor: @escaping () -> Void,
         onOpenSettingsFallback: @escaping () -> Void,
+        antigravityRefresh: AntigravityQuotaRefresh? = nil,
         sizing: MenuPanelSizing = MenuPanelSizing()
     ) {
         self.sizing = sizing
@@ -21,6 +23,7 @@ public struct MenuPanelRootView: View {
         self.activityMonitorState = activityMonitorState
         self.onOpenActivityMonitor = onOpenActivityMonitor
         self.onOpenSettingsFallback = onOpenSettingsFallback
+        self.antigravityRefresh = antigravityRefresh
     }
 
     public var body: some View {
@@ -40,6 +43,7 @@ public struct MenuPanelRootView: View {
                     case .quota:
                         QuotaOverviewView(
                             providers: model.snapshot.providers,
+                            antigravityRefresh: model.isFixtureMode ? nil : antigravityRefresh,
                             onLoginProvider: { providerID, request in
                                 await model.loginProvider(
                                     providerID,

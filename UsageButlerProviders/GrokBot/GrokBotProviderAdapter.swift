@@ -153,7 +153,7 @@ public actor GrokBotProviderAdapter: ProviderAdapter {
             case .noSession, .invalidSession: code = .authenticationRequired
             case .expiredSession: code = .authenticationExpired
             case .identityMismatch: code = .identityMismatch
-            case .databaseUnavailable: code = .serviceUnavailable
+            case .databaseUnavailable: code = .localSourceUnavailable
             case .http(401), .http(403): code = .authenticationRequired
             case .http(429): code = .rateLimited
             case .http, .quotaUnavailable: code = .serviceUnavailable

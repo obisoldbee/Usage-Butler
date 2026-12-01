@@ -13,6 +13,7 @@ public enum FailureCode: String, Equatable, Hashable, Sendable, CaseIterable {
     case cancelled
     case processFailed
     case cacheCorrupt
+    case localSourceUnavailable
     case cacheUnavailable
     case identityMismatch
     case shutdown

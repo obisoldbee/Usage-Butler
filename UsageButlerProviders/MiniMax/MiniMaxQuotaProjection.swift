@@ -113,7 +113,7 @@ public enum MiniMaxQuotaProjector {
         if raw.status == 3 {
             return .unlimited(sourceStatus: raw.status)
         }
-        guard raw.status == 1 else {
+        guard raw.hasFiniteReading(for: modelName) else {
             return .unavailable(.unsupportedStatus(raw.status))
         }
 

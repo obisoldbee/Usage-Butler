@@ -42,6 +42,14 @@ public struct ParsedMiniMaxQuotaWindow: Equatable, Sendable {
     public let remainingPercent: Decimal
     public let status: Int
 
+    // The CLI uses explicit remaining percent for general even with no counts.
+    // Status 2 alone, and video rows with this status, have no such contract.
+    func hasFiniteReading(for model: String) -> Bool {
+        status == 1 || (model == "general" && status == 2 && remainingPercent == 0 &&
+            totalCount == 0 && usageCount == 0 && startTimeMilliseconds > 0 &&
+            endTimeMilliseconds > startTimeMilliseconds && remainsTimeMilliseconds >= 0)
+    }
+
     public init(
         startTimeMilliseconds: Int64,
         endTimeMilliseconds: Int64,
@@ -85,7 +93,7 @@ public struct ParsedMiniMaxModelQuota: Equatable, Sendable {
         }
         // Unlimited is an explicit capability, not a finite count/percent tuple.
         if window.status == 3 { return nil }
-        guard window.status == 1 else {
+        guard window.hasFiniteReading(for: modelName) else {
             return .unsupportedSemantics("minimax.window.status")
         }
         if isWeekly, let boost = weeklyBoostPermille,

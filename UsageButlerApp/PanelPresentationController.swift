@@ -265,6 +265,7 @@ private struct PanelRootView: View {
             activityMonitorState: runtime.activityMonitorState,
             onOpenActivityMonitor: runtime.openActivityMonitor,
             onOpenSettingsFallback: runtime.openSettingsFallback,
+            antigravityRefresh: runtime.antigravityRefresh,
             sizing: sizing
         )
     }

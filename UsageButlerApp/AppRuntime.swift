@@ -28,6 +28,7 @@ final class AppRuntime: ObservableObject {
 
     let menuModel: MenuPanelViewModel
     let launchMode: RuntimeLaunchMode
+    private(set) var antigravityRefresh: AntigravityQuotaRefresh?
     var panelController: PanelPresentationController?
     lazy var settingsPresentation = SettingsPresentationBridge(report: { [weak self] issue in
         self?.menuModel.updateSettingsOpeningIssue(issue)
@@ -168,6 +169,15 @@ final class AppRuntime: ObservableObject {
             backgroundNetwork = BackgroundNetworkController.constructForRuntime(model: menuModel.backgroundNetwork,
                 process: menuModel.processNetwork, defaults: defaults)
         } else { backgroundNetwork = nil }
+        if composition != nil {
+            let query = AntigravityQuotaQuery()
+            antigravityRefresh = AntigravityQuotaRefresh(
+                defaults: defaults,
+                clock: SystemClockPort(),
+                frequency: globalRefreshFrequency,
+                query: { try await query.refresh() }
+            )
+        }
         configureMenuActions()
         menuModel.updateGlobalShortcutText(
             defaults.string(forKey: ProviderPreferenceKey.globalShortcut)
@@ -302,6 +312,7 @@ final class AppRuntime: ObservableObject {
 
     private func startProductionRuntime() async {
         guard let composition, !isShuttingDown else { return }
+        antigravityRefresh?.start()
 
         for controller in composition.controllers.values {
             let task = Task { @MainActor [weak self, controller] in
@@ -447,6 +458,9 @@ final class AppRuntime: ObservableObject {
 
         let controllers = Array(composition.controllers.values)
         await withTaskGroup(of: Void.self) { group in
+            if let cadence = antigravityRefresh {
+                group.addTask { await cadence.refreshNow() }
+            }
             for controller in controllers {
                 group.addTask {
                     _ = await controller.send(
@@ -460,8 +474,9 @@ final class AppRuntime: ObservableObject {
     private func requestLifecycleRefresh(
         reason: ProviderLifecycleRefreshReason
     ) {
-        guard composition != nil, !isShuttingDown,
-              lifecycleRefreshTask == nil else {
+        guard !isShuttingDown else { return }
+        antigravityRefresh?.refreshIfDue()
+        guard composition != nil, lifecycleRefreshTask == nil else {
             return
         }
 
@@ -531,6 +546,7 @@ final class AppRuntime: ObservableObject {
             frequency.rawValue,
             forKey: ProviderPreferenceKey.globalRefreshSeconds
         )
+        antigravityRefresh?.setFrequency(frequency)
         enqueueRefreshPolicyUpdate(for: ProviderID.allCases)
     }
 
@@ -716,6 +732,7 @@ final class AppRuntime: ObservableObject {
             }
             return allAccepted
         }
+        if accepted { antigravityRefresh?.clear() }
         return accepted ? .completed : .failed
     }
 
@@ -871,6 +888,7 @@ final class AppRuntime: ObservableObject {
                         stage: recovered ? .recovery : .runtime, reason: recovered ? .recovered : .providerFailure,
                         timestamp: reading.wallTime,
                         failureCode: projection.state.scopedFailures.current?.failure.code,
+                        rpc: projection.state.scopedFailures.current.flatMap { ProviderDiagnosticEvent.RPC($0.failure.diagnosticCode) },
                         retryAt: projection.automaticRefresh ? ProviderRetryTiming.date(for: projection.state.refresh.gate, reading: reading) : nil,
                         retryGate: .init(projection.state.refresh.gate), automaticRetry: projection.automaticRefresh)
                     Task { await journal.record(event) }
@@ -961,6 +979,7 @@ final class AppRuntime: ObservableObject {
         refreshPolicyUpdateTask?.cancel()
         lifecycleRefreshTask?.cancel()
         freshnessTickTask?.cancel()
+        await antigravityRefresh?.shutdown()
         await backgroundNetwork?.disconnect()
         await validationNetworkCollector?.shutdown()
 

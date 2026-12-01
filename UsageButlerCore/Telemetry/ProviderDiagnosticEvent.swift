@@ -27,6 +27,19 @@ public struct ProviderDiagnosticEvent: Codable, Equatable, Identifiable, Sendabl
     public let stage: Stage
     public let reason: Reason
     public let failureCode: String?
+    public struct RPC: Codable, Equatable, Sendable {
+        public enum Phase: String, Codable, Sendable { case startup, account, rate_limits }
+        public let phase: Phase
+        public let code: Int32
+        public init?(_ diagnostic: String) {
+            let parts = diagnostic.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 5, parts[0] == "openai", parts[1] == "transport",
+                  let phase = Phase(rawValue: String(parts[2])), parts[3] == "rpc_error",
+                  let code = Int32(parts[4]), String(code) == parts[4] else { return nil }
+            self.phase = phase; self.code = code
+        }
+    }
+    public let rpc: RPC?
     public let retryAt: Date?
     public let retryGate: RetryGate?
     public let automaticRetry: Bool?
@@ -51,13 +64,14 @@ public struct ProviderDiagnosticEvent: Codable, Equatable, Identifiable, Sendabl
 
     public init(providerID: ProviderID, stage: Stage, reason: Reason,
                 attemptID: UUID = UUID(), timestamp: Date = Date(), failureCode: FailureCode? = nil,
-                retryAt: Date? = nil, retryGate: RetryGate? = nil, automaticRetry: Bool? = nil, cliVersion: String? = nil, executableSHA256: String? = nil,
+                rpc: RPC? = nil, retryAt: Date? = nil, retryGate: RetryGate? = nil, automaticRetry: Bool? = nil, cliVersion: String? = nil, executableSHA256: String? = nil,
                 exitCode: Int32? = nil, durationMilliseconds: Int? = nil,
                 stdoutBytes: Int? = nil, stderrBytes: Int? = nil, fieldPath: String? = nil,
                 model: String? = nil, window: String? = nil, values: [String: Double] = [:]) {
         id = UUID(); self.attemptID = attemptID; self.timestamp = timestamp
         provider = providerID.rawValue; self.stage = stage; self.reason = reason
         self.failureCode = failureCode?.rawValue; self.retryAt = retryAt
+        self.rpc = providerID == .openAI && failureCode == .serviceUnavailable ? rpc : nil
         self.retryGate = retryGate; self.automaticRetry = automaticRetry
         self.cliVersion = cliVersion.flatMap { $0.range(of: #"^\d{1,5}\.\d{1,5}\.\d{1,5}$"#, options: .regularExpression) != nil ? $0 : nil }
         self.executableSHA256 = executableSHA256.flatMap { $0.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil ? $0 : nil }
@@ -73,6 +87,7 @@ public struct ProviderDiagnosticEvent: Codable, Equatable, Identifiable, Sendabl
     /// Enforce the same closed fields when reading an on-disk event.
     public var isSafe: Bool {
         ["openAI", "miniMax", "ark"].contains(provider)
+            && (rpc == nil || (provider == ProviderID.openAI.rawValue && failureCode == FailureCode.serviceUnavailable.rawValue))
             && timestamp.timeIntervalSince1970.isFinite
             && (failureCode == nil || FailureCode(rawValue: failureCode!) != nil)
             && (cliVersion == nil || cliVersion!.range(of: #"^\d{1,5}\.\d{1,5}\.\d{1,5}$"#, options: .regularExpression) != nil)

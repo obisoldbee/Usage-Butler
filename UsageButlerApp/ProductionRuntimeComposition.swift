@@ -251,6 +251,7 @@ enum ProductionRuntimeFactory {
         let service = QuotaAlertService(
             channels: channels,
             markerStore: UserDefaultsQuotaAlertMarkerStore(boxed: defaultsBox),
+            unavailableChannels: larkProcessClient == nil ? ["lark"] : [],
             isAlertsEnabled: {
                 defaultsBox.defaults.object(forKey: ProviderPreferenceKey.quotaAlertsEnabled) as? Bool
                     ?? true

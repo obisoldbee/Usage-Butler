@@ -39,12 +39,16 @@ public enum QuotaExhaustionTracker {
     /// so those edges are armed for next time.
     public static func consume(
         statuses: [QuotaMetricStatus],
+        observedAt: Date? = nil,
         into markers: inout [String: String]
     ) -> (freshExhaustions: [QuotaExhaustionFinding], recoveries: [QuotaMetricStatus]) {
         var freshExhaustions: [QuotaExhaustionFinding] = []
         var recoveries: [QuotaMetricStatus] = []
         for status in statuses {
             if status.isExhausted {
+                if let observedAt, let previous = markers[status.metricKey].flatMap(resetTimestamp),
+                   let current = resetTimestamp(from: status.cycleKey),
+                   current > previous, observedAt.timeIntervalSince1970 < previous { continue }
                 if !isSameCycle(markers[status.metricKey], status.cycleKey) {
                     freshExhaustions.append(status.exhaustedFinding)
                     markers[status.metricKey] = status.cycleKey

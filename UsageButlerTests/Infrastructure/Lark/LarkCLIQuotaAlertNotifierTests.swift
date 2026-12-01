@@ -26,7 +26,7 @@ final class LarkCLIQuotaAlertNotifierTests: XCTestCase {
     )
 
     private var expectedText: String {
-        "额度已用完\n火山方舟 · prod-1：已用 100%\n-- 额度管家 Usage-Butler"
+        "额度已用完\n火山方舟 · prod-1：已用 100%"
     }
 
     private func successOutput(_ stdout: String) -> Result<ChildProcessOutput, ProviderFailure> {
@@ -140,6 +140,18 @@ final class LarkCLIQuotaAlertNotifierTests: XCTestCase {
         XCTAssertEqual(failure.recovery, .retry)
     }
 
+    func testOnlyExplicitRejectionRetriesOnceWithUnchangedTarget() async {
+        for (reply, enabled, expected) in [(#"{"ok":false}"#, true, 2), (#"{"ok":false}"#, false, 1),
+                                            ("unparseable", true, 1), (#"{"ok":true}"#, true, 1)] {
+            let (notifier, client) = await makeNotifier(result: successOutput(reply))
+            let attempt = await notifier.deliver(payload, retryAllowed: { enabled })
+            let requests = await client.requests
+            XCTAssertEqual(attempt.count, expected)
+            XCTAssertEqual(requests.count, expected)
+            XCTAssertEqual(requests.first?.arguments, requests.last?.arguments)
+        }
+    }
+
     func testNonJSONStdoutIsRejected() async {
         let (notifier, _) = await makeNotifier(result: successOutput("sent! (no json)"))
 
@@ -147,7 +159,7 @@ final class LarkCLIQuotaAlertNotifierTests: XCTestCase {
             XCTFail("non-JSON stdout must be a typed failure")
             return
         }
-        XCTAssertEqual(failure.diagnosticCode, "quotaAlert.lark.ok_false")
+        XCTAssertEqual(failure.diagnosticCode, "quotaAlert.lark.unconfirmed")
     }
 
     func testClientFailurePassesThroughUnchanged() async {

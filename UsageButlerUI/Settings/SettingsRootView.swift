@@ -6,6 +6,7 @@ import UsageButlerDomain
 public struct SettingsRootView: View {
     @ObservedObject private var model: MenuPanelViewModel
     private let onQuit: () -> Void
+    private let antigravityRefresh: AntigravityQuotaRefresh?
 
     @AppStorage(ProviderPreferenceKey.globalRefreshSeconds)
     private var globalRefreshSeconds = 300
@@ -13,13 +14,20 @@ public struct SettingsRootView: View {
     private var quotaAlertsEnabled = true
     @AppStorage(ProviderPreferenceKey.larkQuotaAlertChatID)
     private var larkChatID = ""
+    @AppStorage(ProviderPreferenceKey.quotaAlertNotifiedCycles) private var quotaAlertData = Data()
     @AppStorage(QuotaDisplayMode.preferenceKey)
     private var storedQuotaDisplayMode = QuotaDisplayMode.source.rawValue
+    @AppStorage(AntigravityQuotaRefresh.enabledKey) private var antigravityEnabled = false
     @State private var feedback: String?
     @State private var showingDiagnostics = false
 
-    public init(model: MenuPanelViewModel, onQuit: @escaping () -> Void) {
+    public init(
+        model: MenuPanelViewModel,
+        antigravityRefresh: AntigravityQuotaRefresh? = nil,
+        onQuit: @escaping () -> Void
+    ) {
         self.model = model
+        self.antigravityRefresh = antigravityRefresh
         self.onQuit = onQuit
     }
 
@@ -166,7 +174,7 @@ public struct SettingsRootView: View {
 
             Divider()
 
-            SettingsRow(title: String(localized: "额度提醒"), subtitle: String(localized: "额度用尽与重置恢复时，发送系统通知与飞书推送")) {
+            SettingsRow(title: String(localized: "额度提醒"), subtitle: String(localized: "额度用完、重置或恢复时提醒")) {
                 Toggle("额度提醒", isOn: $quotaAlertsEnabled)
                     .toggleStyle(.switch)
                     .labelsHidden()
@@ -207,6 +215,28 @@ public struct SettingsRootView: View {
                     }
             }
 
+            Divider()
+
+            DisclosureGroup("最近额度提醒") {
+                let history = QuotaAlertReceipt.history(in: quotaAlertData)
+                if history.isEmpty {
+                    Text("尚无提醒记录").font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(history) { receipt in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(receipt.title).font(.subheadline)
+                        Text(receipt.timestamp.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption).foregroundStyle(.secondary)
+                        ForEach(receipt.channels.keys.sorted(), id: \.self) { channel in
+                            if let outcome = receipt.channels[channel] {
+                                let name = channel == "lark" ? "飞书" : "系统通知"
+                                let retry = outcome.attempts > 1 ? "（已重试）" : ""
+                                Text("\(name) · \(outcome.state.rawValue)\(retry)").font(.caption)
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 3)
+                }
+            }.padding(.horizontal, 12)
             Divider()
 
             SettingsRow(title: String(localized: "诊断信息…")) {
@@ -263,7 +293,7 @@ public struct SettingsRootView: View {
             return String(localized: "检查飞书连接和接收会话")
         case .ready:
             return quotaAlertsEnabled
-                ? String(localized: "飞书提醒已就绪")
+                ? String(localized: "机器人和接收会话已配置")
                 : String(localized: "额度提醒已关闭")
         case .needsChatID:
             return quotaAlertsEnabled
@@ -334,6 +364,20 @@ public struct SettingsRootView: View {
                         feedback = message
                     }
                 )
+            }
+
+            if !model.isFixtureMode, let antigravityRefresh {
+                Divider()
+                SettingsRow(
+                    title: "Antigravity",
+                    subtitle: String(localized: "跟随默认刷新频率")
+                ) {
+                    Toggle("显示 Antigravity 额度", isOn: $antigravityEnabled)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .accessibilityIdentifier("settings.antigravity.enabled")
+                        .onChange(of: antigravityEnabled) { antigravityRefresh.setEnabled($0) }
+                }
             }
 
             Divider()
@@ -742,7 +786,7 @@ private struct ProviderSettingsRow: View {
 
     @ViewBuilder
     private func failureLabel(_ code: FailureCode) -> some View {
-        let presentation = ProviderPresentation.failure(code)
+        let presentation = ProviderPresentation.failure(code, for: provider.id)
         Label(presentation.title, systemImage: presentation.symbol)
             .foregroundStyle(presentation.color)
     }

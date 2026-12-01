@@ -6,6 +6,8 @@ public struct QuotaOverviewView: View {
     let providers: [Stage3ProviderProjection]
     @AppStorage(QuotaDisplayMode.preferenceKey)
     private var storedDisplayMode = QuotaDisplayMode.source.rawValue
+    @AppStorage(AntigravityQuotaRefresh.enabledKey) private var antigravityEnabled = false
+    private let antigravityRefresh: AntigravityQuotaRefresh?
     let onLoginProvider: (
         ProviderID,
         ProviderLoginRequest
@@ -13,18 +15,20 @@ public struct QuotaOverviewView: View {
 
     public init(
         providers: [Stage3ProviderProjection],
+        antigravityRefresh: AntigravityQuotaRefresh? = nil,
         onLoginProvider: @escaping (
             ProviderID,
             ProviderLoginRequest
         ) async -> ProviderLoginFeedback
     ) {
         self.providers = providers
+        self.antigravityRefresh = antigravityRefresh
         self.onLoginProvider = onLoginProvider
     }
 
     public var body: some View {
         LazyVStack(spacing: 12) {
-            if providers.isEmpty {
+            if providers.isEmpty && (!antigravityEnabled || antigravityRefresh == nil) {
                 VStack(spacing: 10) {
                     Image(systemName: "gauge.with.dots.needle.0percent")
                         .font(.largeTitle)
@@ -43,6 +47,12 @@ public struct QuotaOverviewView: View {
                         onLogin: { request in
                             await onLoginProvider(provider.id, request)
                         }
+                    )
+                }
+                if antigravityEnabled, let antigravityRefresh {
+                    AntigravityQuotaCard(
+                        displayMode: .validated(storedValue: storedDisplayMode),
+                        source: antigravityRefresh
                     )
                 }
             }
@@ -222,6 +232,7 @@ private struct ProviderQuotaCard: View {
                         product: product,
                         displayMode: displayMode,
                         accent: accent,
+                        commonStaleTime: ProviderQuotaStatusPlacement.commonStaleTime(for: provider),
                         refreshIntervalSeconds: effectiveRefreshIntervalSeconds
                     )
                 }
@@ -333,6 +344,12 @@ private struct ProviderQuotaCard: View {
 }
 
 enum ProviderQuotaStatusPlacement {
+    static func commonStaleTime(for provider: Stage3ProviderProjection) -> Date? {
+        guard provider.partialDataState == nil, case let .stale(asOf) = provider.dataState else { return nil }
+        let rows = provider.products.flatMap(\.metrics)
+        return !rows.isEmpty && rows.allSatisfy { $0.dataState == .stale(asOf: asOf) } ? asOf : nil
+    }
+
     static func showsBodyStatusRow(
         for provider: Stage3ProviderProjection
     ) -> Bool {
@@ -477,7 +494,7 @@ private struct ProviderQuotaStateRow: View {
         } else if let failureCode = ProviderStatusPriority.visibleFailure(
             for: provider
         ) {
-            let presentation = ProviderPresentation.failure(failureCode)
+            let presentation = ProviderPresentation.failure(failureCode, for: provider.id)
             Image(systemName: presentation.symbol)
                 .foregroundStyle(presentation.color)
         } else if ProviderStatusPriority.visiblePartial(for: provider) != nil {
@@ -515,7 +532,7 @@ private struct ProviderQuotaStateRow: View {
         ) {
             return provider.isQuotaValidationFailure
                 ? String(localized: "部分额度数据异常")
-                : ProviderPresentation.failure(failureCode).title
+                : ProviderPresentation.failure(failureCode, for: provider.id).title
         }
         if ProviderStatusPriority.visiblePartial(for: provider) != nil {
             return String(localized: "部分信息未更新")
@@ -558,6 +575,7 @@ private struct ProviderQuotaStateRow: View {
                 localized: "部分项目显示 \(partial.retainedStaleAsOf.formatted(date: .abbreviated, time: .shortened)) 缓存数据"
             )
         }
+        if ProviderQuotaStatusPlacement.commonStaleTime(for: provider) != nil { return nil }
         if case let .stale(asOf) = provider.dataState {
             return String(
                 localized: "显示 \(asOf.formatted(date: .abbreviated, time: .shortened)) 缓存数据"
@@ -585,6 +603,7 @@ private struct ProductQuotaSection: View {
     let product: Stage3QuotaProductProjection
     let displayMode: QuotaDisplayMode
     let accent: Color
+    let commonStaleTime: Date?
     let refreshIntervalSeconds: Int
 
     var body: some View {
@@ -622,6 +641,7 @@ private struct ProductQuotaSection: View {
                         metric: metric,
                         displayMode: displayMode,
                         accent: accent,
+                        commonStaleTime: commonStaleTime,
                         refreshIntervalSeconds: refreshIntervalSeconds
                     )
                 }
@@ -631,19 +651,20 @@ private struct ProductQuotaSection: View {
     }
 }
 
+enum QuotaMetricLayout {
+    static let titleWidth: CGFloat = 116
+    static let columnSpacing: CGFloat = 10
+    static let horizontalPadding: CGFloat = 14
+}
+
 private struct QuotaMetricRow: View {
     let metric: Stage3QuotaMetricProjection
     let displayMode: QuotaDisplayMode
     let accent: Color
+    let commonStaleTime: Date?
     let refreshIntervalSeconds: Int
 
     @State private var isExpanded = false
-
-    private let titleWidth: CGFloat = 116
-    // Longest event copy ("23小时59分后重置", 3-digit-day countdowns) measures
-    // ~89–95pt at .caption; 96pt keeps every row single-line while letting the
-    // bar take the remaining width.
-    private let eventTextWidth: CGFloat = 96
 
     private var expandableItems: [Stage3ResetEntitlementItem] {
         metric.resetEntitlements ?? []
@@ -654,7 +675,7 @@ private struct QuotaMetricRow: View {
     }
 
     var body: some View {
-        if !isEntitlement && presentation.detailText == nil {
+        if !presentation.hasDetails {
             rowContent(showChevron: false)
         } else {
             Button {
@@ -682,7 +703,7 @@ private struct QuotaMetricRow: View {
     }
 
     private func rowContent(showChevron: Bool) -> some View {
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: QuotaMetricLayout.columnSpacing) {
             HStack(spacing: 6) {
                 Text(metric.title)
                     .font(.subheadline.weight(.medium))
@@ -696,7 +717,7 @@ private struct QuotaMetricRow: View {
                         .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
                 }
             }
-            .frame(width: titleWidth, alignment: .leading)
+            .frame(width: QuotaMetricLayout.titleWidth, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 4) {
@@ -719,7 +740,7 @@ private struct QuotaMetricRow: View {
                         .accessibilityValue(valueText)
                 }
 
-                if case let .stale(asOf)? = metric.dataState {
+                if case let .stale(asOf)? = metric.dataState, commonStaleTime != asOf {
                     Text(String(localized: "显示 \(asOf.formatted(date: .abbreviated, time: .shortened)) 的结果"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -727,14 +748,10 @@ private struct QuotaMetricRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Text(eventText)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.trailing)
-                .frame(width: eventTextWidth, alignment: .trailing)
+            QuotaEventLabel(text: eventText)
         }
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 14)
+        .padding(.horizontal, QuotaMetricLayout.horizontalPadding)
         .padding(.vertical, 10)
         .accessibilityElement(children: .combine)
     }
@@ -757,10 +774,6 @@ private struct QuotaMetricRow: View {
                 .foregroundStyle(.secondary)
 
             VStack(spacing: 0) {
-                if expandableItems.isEmpty {
-                    Text("当前服务未提供单次额度的具体到期时间。")
-                        .font(.caption).foregroundStyle(.secondary).padding(12)
-                }
                 ForEach(Array(expandableItems.enumerated()), id: \.element.id) { index, item in
                     if index > 0 {
                         Divider()
@@ -774,10 +787,13 @@ private struct QuotaMetricRow: View {
                             .font(.caption)
                             .lineLimit(1)
                         Spacer(minLength: 0)
-                        Text(item.expiresAt.map { "\(absoluteDateTimeText($0)) 到期" } ?? "到期时间未知")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        QuotaEventLabel(
+                            text: item.expiresAt.map {
+                                QuotaEventLabel.text(for: .init(
+                                    kind: .entitlementExpiry, occursAt: $0, style: .absoluteDateTime
+                                ))
+                            } ?? String(localized: "到期时间未知")
+                        )
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -833,6 +849,27 @@ private struct QuotaMetricRow: View {
 
     private var eventText: String {
         guard let event = metric.event else { return isEntitlement ? "到期时间未知" : "—" }
+        return QuotaEventLabel.text(for: event)
+    }
+
+    private var isEntitlement: Bool {
+        if case .entitlement = metric.value { return true }
+        return false
+    }
+}
+
+struct QuotaEventLabel: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .frame(width: 96, alignment: .trailing)
+    }
+
+    static func text(for event: Stage3TimeEvent, relativeTo now: Date = .now) -> String {
         let suffix: String
         switch event.kind {
         case .reset: suffix = String(localized: "重置")
@@ -844,7 +881,7 @@ private struct QuotaMetricRow: View {
         case .absoluteDateTime:
             return "\(absoluteDateTimeText(event.occursAt)) \(suffix)"
         case .relativeCountdown:
-            let seconds = max(Int(event.occursAt.timeIntervalSinceNow), 0)
+            let seconds = max(Int(event.occursAt.timeIntervalSince(now)), 0)
             let days = seconds / 86_400
             let hours = (seconds % 86_400) / 3_600
             let minutes = (seconds % 3_600) / 60
@@ -858,12 +895,7 @@ private struct QuotaMetricRow: View {
         }
     }
 
-    private var isEntitlement: Bool {
-        if case .entitlement = metric.value { return true }
-        return false
-    }
-
-    private func absoluteDateTimeText(_ date: Date) -> String {
+    private static func absoluteDateTimeText(_ date: Date) -> String {
         date.formatted(
             .dateTime
                 .locale(Locale(identifier: "zh_CN"))

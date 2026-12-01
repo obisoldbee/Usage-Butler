@@ -8,6 +8,32 @@ import XCTest
 final class PresentationTests: XCTestCase {
     private let fixedNow = Date(timeIntervalSince1970: 1_786_400_000)
 
+    func testQuotaEventLabelsUseCompactLocalTimeAndPreserveEventKind() throws {
+        let calendar = Calendar(identifier: .gregorian)
+        let evening = try XCTUnwrap(calendar.date(from: DateComponents(
+            year: 2026, month: 12, day: 1, hour: 20, minute: 18
+        )))
+        let overnight = try XCTUnwrap(calendar.date(from: DateComponents(
+            year: 2026, month: 11, day: 26, hour: 1, minute: 32
+        )))
+
+        XCTAssertEqual(QuotaEventLabel.text(for: .init(
+            kind: .reset, occursAt: evening, style: .absoluteDateTime
+        )), "12/1 20:18 重置")
+        XCTAssertEqual(QuotaEventLabel.text(for: .init(
+            kind: .entitlementExpiry, occursAt: overnight, style: .absoluteDateTime
+        )), "11/26 01:32 到期")
+    }
+
+    func testQuotaEventLabelKeepsSourceCountdown() {
+        let event = Stage3TimeEvent(
+            kind: .refresh,
+            occursAt: fixedNow.addingTimeInterval(3 * 3_600 + 34 * 60),
+            style: .relativeCountdown
+        )
+        XCTAssertEqual(QuotaEventLabel.text(for: event, relativeTo: fixedNow), "3小时34分后刷新")
+    }
+
     func testActivityMonitorFieldTitlesMatchAcceptedCopy() {
         XCTAssertEqual(
             MemoryFieldID.allCases.map(MemoryFieldPresentation.title),
@@ -20,6 +46,21 @@ final class PresentationTests: XCTestCase {
             ProviderID.allCases.map(ProviderPresentation.displayName),
             ["OpenAI", "MiniMax", "火山方舟", "Grok"]
         )
+    }
+
+    func testGrokSessionAccessFailureUsesCursorCopyAndKeepsCLICopy() {
+        XCTAssertEqual(ProviderPresentation.failure(.permissionDenied, for: .grokBot).title, "无法读取 Cursor 会话")
+        XCTAssertEqual(ProviderPresentation.loginFeedbackMessage(.verificationFailed(.permissionDenied), for: .grokBot),
+                       "Grok 登录已结束，无法读取 Cursor 会话，请重试")
+        for provider in [ProviderID.openAI, .miniMax, .ark] {
+            XCTAssertEqual(ProviderPresentation.failure(.serviceUnavailable, for: provider).title,
+                           provider == .openAI ? "Codex 查询返回错误" : "服务暂时不可用")
+            for code in FailureCode.allCases where code != .serviceUnavailable {
+                XCTAssertEqual(ProviderPresentation.failure(code, for: provider).title,
+                               ProviderPresentation.failure(code).title)
+            }
+            XCTAssertEqual(ProviderPresentation.failure(.permissionDenied, for: provider).title, "无法访问 CLI")
+        }
     }
 
     func testRateLimitedLoginUsesSpecificUserFacingCopy() {
@@ -820,20 +861,29 @@ final class PresentationTests: XCTestCase {
         XCTAssertEqual(trace.points[0].y, 0.6, accuracy: 0.000_001)
     }
 
+    func testCommonCacheTimeRequiresEveryRowToHaveThatExactTimestamp() {
+        let older = fixedNow.addingTimeInterval(-900)
+        func provider(_ states: [Stage3QuotaMetricDataState?], partial: Bool = false) -> Stage3ProviderProjection {
+            .init(id: .openAI, rowState: .connected, dataState: .stale(asOf: fixedNow),
+                  partialDataState: partial ? .init(freshAsOf: fixedNow, retainedStaleAsOf: older) : nil,
+                  products: [.init(id: "p", metrics: states.enumerated().map { i, state in
+                      .init(id: String(i), title: "Codex", value: .percent(value: 0, direction: .remaining), dataState: state)
+                  })], capturedAt: fixedNow, origin: .runtime)
+        }
+        let stale = Stage3QuotaMetricDataState.stale(asOf: fixedNow)
+        XCTAssertEqual(ProviderQuotaStatusPlacement.commonStaleTime(for: provider([stale, stale])), fixedNow)
+        for mixed in [provider([stale, .stale(asOf: older)]), provider([stale, .fresh(asOf: fixedNow)]),
+                      provider([stale, nil]), provider([stale], partial: true), provider([])] {
+            XCTAssertNil(ProviderQuotaStatusPlacement.commonStaleTime(for: mixed))
+        }
+    }
+
     func testQuotaUpdateHeaderLabelIsTruthfulToDataState() {
         XCTAssertNil(
             QuotaUpdatePresentation.headerLabel(dataState: .unknown)
         )
-        for state in [
-            Stage3ProviderDataState.fresh(asOf: fixedNow),
-            Stage3ProviderDataState.stale(asOf: fixedNow)
-        ] {
-            let label = QuotaUpdatePresentation.headerLabel(dataState: state)
-            XCTAssertTrue(
-                label?.hasPrefix("更新于") == true,
-                "Expected a 更新于 label for \(state)"
-            )
-        }
+        XCTAssertTrue(QuotaUpdatePresentation.headerLabel(dataState: .fresh(asOf: fixedNow))?.hasPrefix("更新于") == true)
+        XCTAssertTrue(QuotaUpdatePresentation.headerLabel(dataState: .stale(asOf: fixedNow))?.hasPrefix("上次成功") == true)
     }
 
     func testMemoryPressureLayoutSmoothsDenseRecentSamples() throws {

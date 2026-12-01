@@ -63,9 +63,10 @@ enum QuotaAlertFixture {
         metricID: String = "m-1",
         sourceLabel: String? = nil,
         window: QuotaWindow? = nil,
+        asOf: Date = date,
         value: QuotaMetricValue
     ) -> QuotaMetric {
-        let provenance = Self.provenance(productID: productID, metricID: metricID)
+        let provenance = Self.provenance(productID: productID, metricID: metricID, fetchedAt: asOf)
         return QuotaMetric(
             id: MetricID(sourceIdentity: provenance.sourceIdentity),
             sourceMetricID: metricID,
@@ -74,7 +75,7 @@ enum QuotaAlertFixture {
             value: value,
             sourceStatus: nil,
             provenance: provenance,
-            state: .authoritativeData(asOf: date)
+            state: .authoritativeData(asOf: asOf)
         )
     }
 

@@ -50,9 +50,19 @@ public enum ProviderPresentation {
     }
 
     public static func failure(
-        _ code: FailureCode
+        _ code: FailureCode,
+        for provider: ProviderID? = nil
     ) -> (title: String, symbol: String, color: Color) {
-        switch code {
+        if provider == .openAI, code == .serviceUnavailable {
+            return (String(localized: "Codex 查询返回错误"), "exclamationmark.bubble", .orange)
+        }
+        if provider == .grokBot, code == .localSourceUnavailable {
+            return (String(localized: "无法读取本机 Cursor 会话"), "externaldrive.badge.exclamationmark", .orange)
+        }
+        if provider == .grokBot, code == .permissionDenied {
+            return (String(localized: "无法读取 Cursor 会话"), "lock.trianglebadge.exclamationmark", .red)
+        }
+        return switch code {
         case .missingExecutable:
             (String(localized: "未找到 CLI"), "terminal", .orange)
         case .networkUnavailable:
@@ -69,6 +79,8 @@ public enum ProviderPresentation {
             (String(localized: "额度输出格式无法识别"), "doc.badge.gearshape", .orange)
         case .permissionDenied:
             (String(localized: "无法访问 CLI"), "lock.trianglebadge.exclamationmark", .red)
+        case .localSourceUnavailable:
+            (String(localized: "本机额度来源不可用"), "externaldrive.badge.exclamationmark", .orange)
         case .cacheCorrupt, .cacheUnavailable:
             (String(localized: "本地缓存不可用"), "externaldrive.badge.exclamationmark", .orange)
         case .identityMismatch:
@@ -100,7 +112,7 @@ public enum ProviderPresentation {
             return String(localized: "\(name) 登录已结束，授权到期时间尚未更新，请重试")
         case let .verificationFailed(code):
             if let code {
-                return String(localized: "\(name) 登录已结束，\(failure(code).title)，请重试")
+                return String(localized: "\(name) 登录已结束，\(failure(code, for: provider).title)，请重试")
             }
             return String(localized: "\(name) 登录已结束，暂未读取到最新额度，请重试")
         case .rateLimited:
@@ -170,7 +182,9 @@ public enum QuotaUpdatePresentation {
         switch dataState {
         case .unknown:
             nil
-        case let .fresh(asOf), let .stale(asOf):
+        case let .stale(asOf):
+            String(localized: "上次成功 \(asOf.formatted(date: Calendar.current.isDateInToday(asOf) ? .omitted : .abbreviated, time: .shortened))")
+        case let .fresh(asOf):
             String(localized: "更新于 \(asOf.formatted(date: .omitted, time: .shortened))")
         }
     }
