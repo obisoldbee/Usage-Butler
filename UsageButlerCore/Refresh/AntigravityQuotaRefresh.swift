@@ -5,29 +5,94 @@ import UsageButlerDomain
 /// Owns the enabled source's refresh lifecycle independently of the panel.
 @MainActor
 public final class AntigravityQuotaRefresh: ObservableObject {
-    public static let enabledKey = "usageButler.antigravity.importEnabled"
+    public nonisolated static let enabledKey = "usageButler.antigravity.importEnabled"
     public static let snapshotKey = "usageButler.antigravity.importedQuota.v1"
 
-    @Published public private(set) var snapshot: AntigravityQuotaSnapshot?
-    @Published public private(set) var isRefreshing = false
+    // Only a successful read in the current session can certify the cached values.
+    private enum Reading {
+        case cached(AntigravityQuotaSnapshot?)
+        case live(AntigravityQuotaSnapshot)
+        case failed(AntigravityQuotaSnapshot?, String)
+    }
+
+    @Published private var reading: Reading {
+        didSet { observeWakeupData() }
+    }
+    private var wakeupGrants: WakeupGrants?
+
+    public func monitorWakeup(_ coordinator: WakeupCoordinator) {
+        wakeupGrants = coordinator.grants
+        observeWakeupData()
+    }
+
+    private func observeWakeupData() {
+        guard let wakeupGrants else { return }
+        for target in [ResetAutoWakeupTarget.antigravityGemini, .antigravityClaudeGPT] {
+            let sample = currentLiveSnapshot.map { WakeupReading($0, for: target) }
+            wakeupGrants.observe(sample, for: target, recheck: committingRecheck == target)
+        }
+    }
+
+    private var committingRecheck: ResetAutoWakeupTarget?
     @Published public private(set) var isEnabled: Bool
-    @Published public private(set) var feedback: String?
+    @Published public private(set) var frequency: ProviderRefreshFrequency
+
+    public var isRefreshing: Bool { active != nil }
+
+    public var snapshot: AntigravityQuotaSnapshot? {
+        switch reading {
+        case let .cached(value), let .failed(value, _): value
+        case let .live(value): value
+        }
+    }
+
+    public var currentLiveSnapshot: AntigravityQuotaSnapshot? {
+        guard canQuery, case let .live(value) = reading else { return nil }
+        return value
+    }
+
+    public var feedback: String? {
+        if case let .failed(_, message) = reading { return message }
+        return nil
+    }
+
+    public func dataState(at now: Date) -> Stage3ProviderDataState {
+        guard let date = snapshot?.importedAt else { return .unknown }
+        guard case .live = reading, date <= now,
+              now.timeIntervalSince(date) < ProviderFreshnessSLA.staleAfter(frequency: frequency)
+        else { return .stale(asOf: date) }
+        return .fresh(asOf: date)
+    }
+
+    public enum AlertUpdate: Sendable {
+        case snapshot(AntigravityQuotaSnapshot)
+        case invalidate
+    }
+
+    private var alertContinuation: AsyncStream<AlertUpdate>.Continuation?
+    private var alertFeed: QuotaAlertService.Feed?
+
+    public func monitorAlerts(_ feed: QuotaAlertService.Feed) {
+        alertFeed = feed
+        if !isEnabled { alertFeed?.submit(.antigravity(.invalidate)) }
+    }
+
+    func drainAlerts() async { _ = await alertFeed?.pending?.value }
 
     private struct ActiveQuery {
         let id: UUID
         let automatic: Bool
-        let task: Task<Void, Never>
+        let task: Task<AntigravityQuotaSnapshot?, Never>
     }
 
     private let defaults: UserDefaults
     private let clock: any ClockPort
     private let query: @Sendable () async throws -> AntigravityQuotaSnapshot
-    private var frequency: ProviderRefreshFrequency
     private var started = false
     private var stopped = false
     private var scheduleID: UUID?
     private var timer: Task<Void, Never>?
-    private var active: ActiveQuery?
+    @Published private var active: ActiveQuery?
     private var intentRevision: UInt64 = 0
     private var lastAttempt: ClockReading?
     private var initialCacheReading: ClockReading?
@@ -43,9 +108,19 @@ public final class AntigravityQuotaRefresh: ObservableObject {
         self.frequency = frequency
         self.query = query
         isEnabled = defaults.bool(forKey: Self.enabledKey)
-        snapshot = defaults.data(forKey: Self.snapshotKey).flatMap {
+        reading = .cached(defaults.data(forKey: Self.snapshotKey).flatMap {
             try? JSONDecoder().decode(AntigravityQuotaSnapshot.self, from: $0)
-        }
+        })
+    }
+
+    /// One runtime consumer observes accepted queries and explicit invalidations in order.
+    /// Loading the display cache never emits a successful query.
+    public func alertUpdates() -> AsyncStream<AlertUpdate> {
+        alertContinuation?.finish()
+        let (stream, continuation) = AsyncStream<AlertUpdate>.makeStream()
+        alertContinuation = continuation
+        if !isEnabled { continuation.yield(.invalidate) }
+        return stream
     }
 
     public func start() {
@@ -62,7 +137,9 @@ public final class AntigravityQuotaRefresh: ObservableObject {
             scheduleAutomatic(allowWallCatchUp: true)
         } else {
             invalidatePending()
-            feedback = nil
+            alertContinuation?.yield(.invalidate)
+            alertFeed?.submit(.antigravity(.invalidate))
+            reading = .cached(snapshot)
         }
     }
 
@@ -82,11 +159,29 @@ public final class AntigravityQuotaRefresh: ObservableObject {
         guard canQuery, !Task.isCancelled else { return }
         let revision = intentRevision
         if let draining = active?.task, draining.isCancelled {
-            await draining.value
+            _ = await draining.value
             guard canQuery, revision == intentRevision, !Task.isCancelled else { return }
         }
         let task = active?.task ?? beginQuery(automatic: false)
-        await task.value
+        _ = await task.value
+    }
+
+    /// An existing query predates this recheck. Drain it without using its
+    /// result. Only a task begun after entry can supply the new anchor.
+    public func recheckAfterWakeup(
+        for target: ResetAutoWakeupTarget? = nil,
+        permitted: @escaping @Sendable (AntigravityQuotaSnapshot?) -> Bool = { _ in true }
+    ) async -> AntigravityQuotaSnapshot? {
+        guard canQuery, !Task.isCancelled else { return nil }
+        let revision = intentRevision
+        if let earlier = active { _ = await earlier.task.value }
+        guard canQuery, revision == intentRevision, !Task.isCancelled else { return nil }
+        guard permitted(currentLiveSnapshot) else { return nil }
+        let previous = snapshot?.importedAt ?? .distantPast
+        let fresh = active?.task ?? beginQuery(automatic: false, target: target, permitted: permitted)
+        guard let result = await fresh.value, result.importedAt > previous,
+              canQuery, revision == intentRevision, !Task.isCancelled, permitted(currentLiveSnapshot) else { return nil }
+        return result
     }
 
     public func refreshIfDue() {
@@ -96,26 +191,34 @@ public final class AntigravityQuotaRefresh: ObservableObject {
         scheduleAutomatic(allowWallCatchUp: true)
     }
 
-    public func clear() {
-        guard !stopped else { return }
+    @discardableResult
+    public func clear() async -> QuotaCacheClearStatus {
+        guard !stopped else { return .notAccepted }
         invalidatePending()
-        snapshot = nil
-        feedback = nil
         defaults.removeObject(forKey: Self.snapshotKey)
+        defer { scheduleAutomatic() }
+        guard defaults.object(forKey: Self.snapshotKey) == nil else { return .unknown }
+        reading = .cached(nil)
         lastAttempt = nil
         initialCacheReading = nil
-        scheduleAutomatic()
+        alertContinuation?.yield(.invalidate)
+        // The retirement is ordered after all old commits and before any new
+        // reads. Delay acknowledgement only for marker persistence, not sends.
+        guard let retirement = alertFeed?.submit(.antigravity(.invalidate)) else { return .unknown }
+        return await retirement.value ? .cleared : .unknown
     }
 
     public func shutdown() async {
         if stopped {
-            await active?.task.value
+            _ = await active?.task.value
             return
         }
         stopped = true
+        alertContinuation?.finish()
+        alertContinuation = nil
         let pendingTimer = timer
         invalidatePending()
-        await active?.task.value
+        _ = await active?.task.value
         await pendingTimer?.value
     }
 
@@ -205,32 +308,39 @@ public final class AntigravityQuotaRefresh: ObservableObject {
         _ = beginQuery(automatic: true)
     }
 
-    private func beginQuery(automatic: Bool) -> Task<Void, Never> {
+    private func beginQuery(
+        automatic: Bool, target: ResetAutoWakeupTarget? = nil, permitted: (@Sendable (AntigravityQuotaSnapshot?) -> Bool)? = nil
+    ) -> Task<AntigravityQuotaSnapshot?, Never> {
         cancelTimer()
         let id = UUID()
-        let task = Task { [weak self, query, clock] in
+        let task = Task<AntigravityQuotaSnapshot?, Never> { [weak self, query, clock] in
             let result: Result<AntigravityQuotaSnapshot, Error>
             do {
                 try Task.checkCancellation()
+                if let permitted, !permitted(self?.currentLiveSnapshot) { throw CancellationError() }
                 result = .success(try await query())
             } catch {
                 result = .failure(error)
             }
             let completedAt = await clock.reading()
-            self?.finishQuery(id, result: result, at: completedAt)
+            guard let self else { return nil }
+            if let permitted, !permitted(currentLiveSnapshot) {
+                return finishQuery(id, result: .failure(CancellationError()), at: completedAt)
+            }
+            committingRecheck = target
+            defer { committingRecheck = nil }
+            return finishQuery(id, result: result, at: completedAt)
         }
         active = ActiveQuery(id: id, automatic: automatic, task: task)
-        isRefreshing = true
-        feedback = nil
         return task
     }
 
     private func finishQuery(
         _ id: UUID, result: Result<AntigravityQuotaSnapshot, Error>, at completedAt: ClockReading
-    ) {
-        guard let active, active.id == id else { return }
+    ) -> AntigravityQuotaSnapshot? {
+        guard let active, active.id == id else { return nil }
         self.active = nil
-        isRefreshing = false
+        defer { scheduleAutomatic() }
         if canQuery, !active.task.isCancelled {
             // Failed attempts also reset the timer, avoiding a retry on
             // every wake or panel presentation while the source is down.
@@ -239,14 +349,17 @@ public final class AntigravityQuotaRefresh: ObservableObject {
             case let .success(value):
                 if let data = try? JSONEncoder().encode(value) {
                     defaults.set(data, forKey: Self.snapshotKey)
-                    snapshot = value
+                    reading = .live(value)
+                    alertFeed?.submit(.antigravity(.snapshot(value)))
+                    alertContinuation?.yield(.snapshot(value))
+                    return value
                 }
             case let .failure(error) where !(error is CancellationError):
-                feedback = error.localizedDescription
+                reading = .failed(snapshot, error.localizedDescription)
             case .failure:
                 break
             }
         }
-        scheduleAutomatic()
+        return nil
     }
 }

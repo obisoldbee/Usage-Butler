@@ -978,6 +978,35 @@ private final class EngineQuerySourceFactory: @unchecked Sendable {
 }
 
 extension NetworkHistoryStoreTests {
+    func testReopeningOldEnabledHistoryNeedsCurrentMasterAndIndependentConsent() async throws {
+        for (master, independent) in [(false, true), (true, false), (true, true)] {
+            let (old, _, range, age) = try await browsingStore(positive: false)
+            try await old.setCollectionDesired(true)
+            let directory = old.databaseURL.deletingLastPathComponent()
+            try await old.close()
+            let store = try NetworkHistoryStore(directory: directory, configuration: .init(retentionDays: 14), clock: age.read)
+            let retained = await store.collectionIsDesired()
+            XCTAssertTrue(retained)
+            let factory = EngineQuerySourceFactory()
+            let collector = ProcessNetworkCollector(settle: { try await store.accept($0) },
+                                                    makeSource: { factory.make($0) })
+            let engine = BackgroundNetworkEngine(store: store, collector: collector,
+                query: .init(databaseURL: store.databaseURL), executableSHA256: "synthetic")
+            let suite = UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(master, forKey: NetworkPreferenceKey.collectionEnabled)
+            defaults.set(independent, forKey: NetworkPreferenceKey.backgroundEnabled)
+            await engine.start(resumeAuthorized: NetworkPreferenceKey.allowsBackgroundCollection(defaults))
+            var query = BackgroundNetworkRequest(.query)
+            query.range = range
+            let response = await engine.handle(query)
+            print("old database master=\(master) saved=\(independent) starts=\(factory.sources.count)")
+            XCTAssertEqual(factory.sources.count, master && independent ? 1 : 0)
+            XCTAssertEqual(response.history?.totalApplications, 65)
+            await engine.shutdown(disable: false)
+        }
+    }
+
     func testActualEngineBusyQueryDoesNotBlockStatusOrCollectorAndNextSearchSucceeds() async throws {
         let (store, _, range, _) = try await browsingStore(positive: false)
         let gate = EngineQueryGate(expectation(description: "query executor entered")), factory = EngineQuerySourceFactory()

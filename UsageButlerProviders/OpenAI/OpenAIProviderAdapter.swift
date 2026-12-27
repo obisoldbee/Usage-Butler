@@ -68,7 +68,7 @@ public actor OpenAIProviderAdapter: ProviderAdapter {
             // report `true` for healthy ChatGPT and API-key accounts as well. Login
             // is required only when that provider needs OpenAI credentials and the
             // account payload itself is absent.
-            let needsLogin = account.requiresOpenAIAuth && accountType == nil
+            let needsLogin = Self.needsLogin(account)
             let evidence = AuthenticationEvidence(
                 authority: .providerReport(
                     sourceField: "account/read.account+requiresOpenaiAuth",
@@ -126,8 +126,15 @@ public actor OpenAIProviderAdapter: ProviderAdapter {
         // Keep the contract order deterministic, but do not let account metadata
         // failure prevent an independently successful quota read.
         let accountOutcome = await readAccount()
-        let rateLimitPayload = await reader.readRateLimits()
+        // An explicit sign-out is conclusive. Return it immediately instead
+        // of waiting for a quota RPC whose result we could never accept.
+        if case let .success(account) = accountOutcome, Self.needsLogin(account) {
+            let failure = ProviderFailure.openAIAccountMissing
+            recordFailure(operation: .read, failure: failure)
+            return .failure(failure)
+        }
 
+        let rateLimitPayload = await reader.readRateLimits()
         let rateLimitsDTO: OpenAIRateLimitsReadResponseDTO
         switch rateLimitPayload {
         case let .failure(failure):
@@ -229,7 +236,8 @@ public actor OpenAIProviderAdapter: ProviderAdapter {
                 : .retain,
             resetEntitlementMutation: mapping.resetEntitlementsAreAuthoritative
                 ? .replace(mapping.data.resetEntitlements)
-                : .retain
+                : .retain,
+            observedZeroResetCredits: accountFailure == nil && mapping.data.observedZeroResetCredits
         )
         diagnostic.record(
             operation: .read,
@@ -350,6 +358,10 @@ public actor OpenAIProviderAdapter: ProviderAdapter {
         case let .metric(metricID):
             metricID.sourceIdentity.providerID == .openAI
         }
+    }
+
+    private static func needsLogin(_ account: ParsedOpenAIAccount) -> Bool {
+        account.requiresOpenAIAuth && nonEmpty(account.accountType) == nil
     }
 
     private static func nonEmpty(_ value: String?) -> String? {

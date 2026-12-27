@@ -15,7 +15,7 @@ public actor ProviderController {
     private struct ActiveRead {
         let generation: UInt64
         let scope: ProviderScope
-        let task: Task<ProviderReadResult, Never>
+        let task: Task<ProviderReadResult?, Never>
     }
 
     private struct ActiveLogin {
@@ -40,6 +40,33 @@ public actor ProviderController {
     private var phase: ProviderControllerPhase = .idle
     private var revision: UInt64 = 0
     private var operationGeneration: UInt64 = 0
+    // These tickets refer to reads, not timestamps reported by the service.
+    private var liveReadAt: Date?
+    private var wakeupGrants: WakeupGrants?
+    private var dedicatedRead = false
+    private var alertFeed: QuotaAlertService.Feed?
+
+    public func monitorAlerts(_ feed: QuotaAlertService.Feed) {
+        alertFeed = feed
+        alertFeed?.submit(.provider(currentProjection()))
+    }
+
+    func drainAlerts() async { _ = await alertFeed?.pending?.value }
+
+    public func monitorWakeup(_ coordinator: WakeupCoordinator) {
+        wakeupGrants = coordinator.grants
+        observeWakeupData()
+    }
+
+    private func observeWakeupData() {
+        guard let wakeupGrants, state.id == .openAI || state.id == .miniMax else { return }
+        let target: ResetAutoWakeupTarget = state.id == .openAI ? .openAICodex : .miniMaxGeneral
+        let sample = currentWakeupData().map { WakeupReading($0, for: target) }
+        wakeupGrants.observe(sample, for: target, recheck: dedicatedRead)
+    }
+
+    private var accessRevision: UInt64 = 0
+    private var manualRead: (generation: UInt64, completed: Bool, committed: Date?)?
     private var cacheLoadCompleted = false
     private var discovery: ActiveDiscovery?
     private var read: ActiveRead?
@@ -323,7 +350,13 @@ public actor ProviderController {
         return .completed
     }
 
-    private func clearCache() async -> ProviderIntentOutcome {
+    public func clearQuotaCache(alerts: QuotaAlertService?) async -> QuotaCacheClearStatus {
+        guard phase == .running else { return .notAccepted }
+        guard !cacheClearIsRunning else { return .pending }
+        return QuotaCacheClearStatus(await clearCache(alerts: alerts))
+    }
+
+    private func clearCache(alerts: QuotaAlertService? = nil) async -> ProviderIntentOutcome {
         cacheClearIsRunning = true
         defer { cacheClearIsRunning = false }
         let loginTask = login?.task
@@ -349,6 +382,9 @@ public actor ProviderController {
         }
 
         let result = await cache.clear(providerID: state.id)
+        if case .success = result {
+            await alerts?.cacheWasCleared(state.id, through: revision)
+        }
         guard isCurrentOperation(generation), phase == .running else {
             return .cancelled
         }
@@ -372,16 +408,18 @@ public actor ProviderController {
                     expectedOperationGeneration: generation
                 )
             }
-            return .completed
+            return .rejected(.cacheClearFailed)
         }
 
-        guard isEnabled, case .automatic = policy.cadence else {
-            return .completed
+        // Report the deletion separately from any subsequent refresh.
+        if isEnabled, case .automatic = policy.cadence {
+            if needsDiscoveryBeforeRefresh {
+                _ = await redetectThenRefresh(initiatedBy: .scheduled)
+            } else {
+                _ = await requestRefresh(trigger: .scheduled(scope: .provider))
+            }
         }
-        if needsDiscoveryBeforeRefresh {
-            return await redetectThenRefresh(initiatedBy: .scheduled)
-        }
-        return await requestRefresh(trigger: .scheduled(scope: .provider))
+        return .completed
     }
 
     private func redetectThenRefresh(
@@ -541,8 +579,64 @@ public actor ProviderController {
         }
     }
 
+    /// Joining a pre-reply query is only a barrier. Its completion timestamp
+    /// cannot make that query evidence of a model reply.
+    public func recheckAfterWakeup(
+        permitted: @escaping @Sendable (ProviderQuotaData?) -> Bool = { _ in true }
+    ) async -> ProviderQuotaData? {
+        guard canRecheck, permitted(currentWakeupData()) else { return nil }
+        let entry = operationGeneration
+        let access = accessRevision
+        let source = state.lastGood?.source
+        var committed: ProviderQuotaData?
+        let capture: (ProviderQuotaData) -> Void = { committed = $0 }
+        let trigger = RefreshTrigger.recovery(scope: .provider)
+        var result = await requestRefresh(trigger: trigger, onWakeupRead: capture, permitted: permitted)
+        if case let .joined(generation) = result {
+            for await value in projections() {
+                guard case let .refreshing(_, current, _) = value.state.refresh.activity,
+                      current == generation else { break }
+            }
+            guard canRecheck, access == accessRevision, permitted(currentWakeupData()) else { return nil }
+            if isCurrentOperation(generation) {
+                result = await requestRefresh(trigger: trigger, onWakeupRead: capture, permitted: permitted)
+            }
+        }
+        guard canRecheck, access == accessRevision, permitted(currentWakeupData()) else { return nil }
+        if case .completed = result {
+            guard source == nil || source == committed?.source else { return nil }
+            return committed
+        }
+        // A permitted manual provider read can win either clock await or the
+        // gap after the old read drained. Never use a pre-entry generation.
+        guard let winner = manualRead, winner.generation > entry,
+              isCurrentOperation(winner.generation) else { return nil }
+        if !winner.completed {
+            for await _ in projections() {
+                if !isCurrentOperation(winner.generation) || manualRead?.completed != false || !canRecheck { break }
+            }
+        }
+        guard access == accessRevision, canRecheck, isCurrentOperation(winner.generation), permitted(currentWakeupData()),
+              let date = manualRead?.committed, let value = state.lastGood, value.fetchedAt == date,
+              source == nil || source == value.source else { return nil }
+        return value
+    }
+
+    public func currentWakeupData() -> ProviderQuotaData? {
+        guard canRecheck, login == nil, let data = state.lastGood,
+              data.providerID == state.id, liveReadAt == data.fetchedAt else { return nil }
+        return data
+    }
+
+    private var canRecheck: Bool {
+        isEnabled && phase == .running && !needsDiscoveryBeforeRefresh
+            && !cacheClearIsRunning && !loginCancellationInFlight && !Task.isCancelled
+    }
+
     private func requestRefresh(
         trigger: RefreshTrigger,
+        onWakeupRead: ((ProviderQuotaData) -> Void)? = nil,
+        permitted: @escaping @Sendable (ProviderQuotaData?) -> Bool = { _ in true },
         continuingFrom discoverySuccess: SuccessfulProviderDiscovery? = nil
     ) async -> ProviderIntentOutcome {
         let expectedOperationGeneration = operationGeneration
@@ -552,10 +646,23 @@ public actor ProviderController {
               phase == .running else {
             return .cancelled
         }
+        let wakeup = onWakeupRead != nil
+        guard !wakeup || (canRecheck && permitted(currentWakeupData())) else { return .cancelled }
+        // Drain even a narrower product or metric read. Ordinary requests
+        // continue to use the decision engine's same-scope join rule.
+        if wakeup, case let .refreshing(_, generation, _) = state.refresh.activity {
+            return .joined(generation: generation)
+        }
+        let originalGate = state.refresh.gate
+        let bypassCooldown: Bool
+        switch originalGate {
+        case .cooldown, .backoff: bypassCooldown = wakeup
+        default: bypassCooldown = false
+        }
         let decision = RefreshDecisionEngine.decide(
             state: RefreshDecisionState(
                 activity: discoverySuccess == nil ? state.refresh.activity : .idle,
-                gate: discoverySuccess == nil ? state.refresh.gate : .open,
+                gate: discoverySuccess == nil && !bypassCooldown ? originalGate : .open,
                 isEnabled: isEnabled,
                 acceptsIntents: phase == .running
             ),
@@ -583,7 +690,16 @@ public actor ProviderController {
 
         let key = scheduleKey(scope: trigger.scope)
         let generation = nextOperationGeneration()
-        await scheduler.cancel(key: key)
+        let manual = trigger.initiator == .manual && trigger.scope == .provider
+        if manual { manualRead = (generation, false, nil) }
+        defer {
+            if manual, manualRead?.generation == generation {
+                manualRead?.completed = true
+                publish()
+            }
+        }
+        let policyGeneration = refreshPolicyGeneration
+        let previousSchedule = await scheduler.suspend(key: key)
         guard isCurrentOperation(generation), isEnabled, phase == .running else {
             return .cancelled
         }
@@ -599,12 +715,24 @@ public actor ProviderController {
         )
         apply(startEvents, now: reading.wallTime)
 
+        let previousDate = state.lastGood?.fetchedAt ?? .distantPast
         let adapter = self.adapter
         let scope = trigger.scope
         let discard = await adapter.prepareForRead(retaining: state.lastGood?.source)
         guard isCurrentOperation(generation), isEnabled, phase == .running else { return .cancelled }
         if discard { apply(.sourceIdentityChanged, now: reading.wallTime) }
-        let task = Task { await adapter.read(scope: scope) }
+        // A revoked recheck must unwind its own gate, without taking over or
+        // cancelling a manual generation. Revalidate on both sides of I/O.
+        func abandonRecheck() async -> ProviderIntentOutcome {
+            apply([.operationsCancelled, .gateChanged(originalGate)], now: reading.wallTime)
+            await scheduleAfterRead(wakeup: true, prior: previousSchedule, scope: scope,
+                                    generation: generation, policyGeneration: policyGeneration)
+            return .cancelled
+        }
+        let task = Task<ProviderReadResult?, Never> {
+            if wakeup && !permitted(currentWakeupData()) { return nil }
+            return await adapter.read(scope: scope)
+        }
         read = ActiveRead(generation: generation, scope: scope, task: task)
         let result = await task.value
 
@@ -613,6 +741,17 @@ public actor ProviderController {
               phase == .running,
               read?.generation == generation else {
             return .cancelled
+        }
+        guard let result else {
+            read = nil
+            return await abandonRecheck()
+        }
+        // This is evidence about the current account, independent of permission
+        // to accept a wakeup recheck. Publish before any further suspension.
+        if state.id == .openAI, case .failure(.openAIAccountMissing) = result {
+            liveReadAt = nil
+            wakeupGrants?.invalidate(.openAICodex, newAccount: true)
+            apply(.readAccountMissing, now: reading.wallTime)
         }
         let mayRetain = await adapter.mayRetainLastGoodAfterRead()
         guard isCurrentOperation(generation), isEnabled, phase == .running else { return .cancelled }
@@ -626,6 +765,7 @@ public actor ProviderController {
             return .cancelled
         }
 
+        if wakeup && !permitted(currentWakeupData()) { return await abandonRecheck() }
         if let authentication {
             apply(.authenticationObserved(authentication), now: completedAt.wallTime)
             switch authentication {
@@ -636,11 +776,16 @@ public actor ProviderController {
             }
         }
 
+        liveReadAt = nil
+        dedicatedRead = wakeup
         switch result {
         case let .success(data):
-            retryAttempts.removeValue(forKey: key)
+            if data.fetchedAt > previousDate { liveReadAt = data.fetchedAt }
+            if !wakeup { retryAttempts.removeValue(forKey: key) }
             let completionGate: RefreshGateState
-            if trigger.initiator == .manual {
+            if wakeup {
+                completionGate = originalGate
+            } else if trigger.initiator == .manual {
                 completionGate = .cooldown(
                     until: RefreshDecisionEngine.adding(
                         policy.manualCooldown,
@@ -657,17 +802,22 @@ public actor ProviderController {
                 ],
                 now: completedAt.wallTime
             )
-            await scheduleAutomaticRefresh(
-                scope: trigger.scope,
-                expectedOperationGeneration: generation
-            )
+            if data.fetchedAt > previousDate {
+                if manual && state.lastGood == data { manualRead?.committed = data.fetchedAt }
+                onWakeupRead?(data)
+            }
+            await scheduleAfterRead(wakeup: wakeup, prior: previousSchedule, scope: trigger.scope,
+                                    generation: generation, policyGeneration: policyGeneration)
             await saveCommittedData(data, operationGeneration: generation)
             return .completed
 
         case let .successPatch(patch):
-            retryAttempts.removeValue(forKey: key)
+            if patch.fetchedAt > previousDate { liveReadAt = patch.fetchedAt }
+            if !wakeup { retryAttempts.removeValue(forKey: key) }
             let completionGate: RefreshGateState
-            if trigger.initiator == .manual {
+            if wakeup {
+                completionGate = originalGate
+            } else if trigger.initiator == .manual {
                 completionGate = .cooldown(
                     until: RefreshDecisionEngine.adding(
                         policy.manualCooldown,
@@ -684,37 +834,64 @@ public actor ProviderController {
                 ],
                 now: completedAt.wallTime
             )
-            await scheduleAutomaticRefresh(
-                scope: trigger.scope,
-                expectedOperationGeneration: generation
-            )
+            if let data = state.lastGood, data.fetchedAt > previousDate {
+                if manual && data.fetchedAt == patch.fetchedAt { manualRead?.committed = data.fetchedAt }
+                onWakeupRead?(data)
+            }
+            await scheduleAfterRead(wakeup: wakeup, prior: previousSchedule, scope: trigger.scope,
+                                    generation: generation, policyGeneration: policyGeneration)
             if let committed = state.lastGood {
                 await saveCommittedData(committed, operationGeneration: generation)
             }
             return .completed
 
         case let .partial(patch, failure):
-            await recordReadFailure(
-                event: .refreshPartiallySucceeded(patch, failure),
-                failure: failure,
-                trigger: trigger,
-                generation: generation,
-                reading: completedAt
-            )
+            if patch.fetchedAt > previousDate { liveReadAt = patch.fetchedAt }
+            await finishFailure(.refreshPartiallySucceeded(patch, failure), failure: failure, trigger: trigger,
+                                generation: generation, reading: completedAt, preservedGate: wakeup ? originalGate : nil,
+                                prior: previousSchedule, policyGeneration: policyGeneration)
             if let committed = state.lastGood {
+                if isCurrentOperation(generation), committed.fetchedAt > previousDate { onWakeupRead?(committed) }
                 await saveCommittedData(committed, operationGeneration: generation)
             }
             return .completed
 
         case let .failure(failure):
-            await recordReadFailure(
-                event: .refreshFailed(failure),
-                failure: failure,
-                trigger: trigger,
-                generation: generation,
-                reading: completedAt
-            )
+            await finishFailure(.refreshFailed(failure), failure: failure, trigger: trigger,
+                                generation: generation, reading: completedAt, preservedGate: wakeup ? originalGate : nil,
+                                prior: previousSchedule, policyGeneration: policyGeneration)
             return .completed
+        }
+    }
+
+    private func finishFailure(_ event: ProviderEvent, failure: ProviderFailure, trigger: RefreshTrigger,
+                               generation: UInt64, reading: ClockReading, preservedGate: RefreshGateState?,
+                               prior: RefreshScheduleToken?, policyGeneration: UInt64) async {
+        if let preservedGate, !isAuthenticationRecoveryFailure(failure),
+           failure.retryClass == .backoff || failure.retryClass == .immediate {
+            apply([event, .gateChanged(preservedGate)], now: reading.wallTime)
+            await scheduleAfterRead(wakeup: true, prior: prior, scope: trigger.scope,
+                                    generation: generation, policyGeneration: policyGeneration)
+        } else {
+            await recordReadFailure(event: event, failure: failure, trigger: trigger,
+                                    generation: generation, reading: reading)
+        }
+    }
+
+    private func scheduleAfterRead(wakeup: Bool, prior: RefreshScheduleToken?, scope: ProviderScope,
+                                   generation: UInt64, policyGeneration: UInt64) async {
+        guard wakeup else {
+            await scheduleAutomaticRefresh(scope: scope, expectedOperationGeneration: generation)
+            return
+        }
+        guard let prior, isCurrentOperation(generation), refreshPolicyGeneration == policyGeneration,
+              isEnabled, phase == .running else { return }
+        let resumed = await scheduler.resume(prior) { [weak self] token in
+            await self?.handleScheduledWake(token, expectedOperationGeneration: generation,
+                                            expectedRefreshPolicyGeneration: policyGeneration)
+        }
+        if let resumed, !isCurrentOperation(generation) || refreshPolicyGeneration != policyGeneration {
+            await scheduler.cancel(token: resumed)
         }
     }
 
@@ -1420,6 +1597,9 @@ public actor ProviderController {
     }
 
     private func invalidateOperations(preservingActiveLogin: Bool = false) {
+        liveReadAt = nil
+        accessRevision &+= 1
+        manualRead = nil
         discovery?.task.cancel()
         read?.task.cancel()
         discovery = nil
@@ -1469,8 +1649,10 @@ public actor ProviderController {
     }
 
     private func publish() {
+        observeWakeupData()
         revision = revision == .max ? 1 : revision + 1
         let projection = currentProjection()
+        alertFeed?.submit(.provider(projection))
         for continuation in projectionContinuations.values {
             continuation.yield(projection)
         }

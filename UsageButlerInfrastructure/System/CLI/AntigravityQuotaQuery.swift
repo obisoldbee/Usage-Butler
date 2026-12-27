@@ -77,6 +77,12 @@ public actor AntigravityQuotaQuery {
         isRunning = true
         defer { isRunning = false }
 
+        let (executable, environment) = try await verifiedCLI()
+        return try await readUsage(executable, environment: environment)
+    }
+
+    func verifiedCLI() async throws -> (URL, [String: String]) {
+        try Task.checkCancellation()
         let executable: URL
         do { executable = try locate() }
         catch { throw QueryError.cliNotFound }
@@ -98,7 +104,10 @@ public actor AntigravityQuotaQuery {
         ))
         guard Self.supportsReadOnlyUsage(version) else { throw QueryError.unsupportedVersion }
         try Task.checkCancellation()
+        return (executable, environment)
+    }
 
+    private func readUsage(_ executable: URL, environment: [String: String]) async throws -> AntigravityQuotaSnapshot {
         // Older releases could treat slash input as a model prompt. The
         // version gate and per-process override are deliberate; never retry
         // with different arguments if the quota call fails.

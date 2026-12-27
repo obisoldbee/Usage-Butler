@@ -482,6 +482,8 @@ public struct ProviderQuotaData: Equatable, Sendable {
     public let products: [QuotaProductData]
     public let balances: [QuotaBalance]
     public let resetEntitlements: [ResetEntitlementSummary]
+    /// A live-only observation for recovery alerts. Never inferred from an empty collection or restored from cache.
+    public let observedZeroResetCredits: Bool
     public let grokBotUsage: GrokBotUsageObservation?
 
     public init(
@@ -491,7 +493,8 @@ public struct ProviderQuotaData: Equatable, Sendable {
         grokBotUsage: GrokBotUsageObservation? = nil,
         products: [QuotaProductData],
         balances: [QuotaBalance],
-        resetEntitlements: [ResetEntitlementSummary]
+        resetEntitlements: [ResetEntitlementSummary],
+        observedZeroResetCredits: Bool = false
     ) {
         self.providerID = providerID
         self.source = source
@@ -499,6 +502,7 @@ public struct ProviderQuotaData: Equatable, Sendable {
         self.products = products
         self.balances = balances
         self.resetEntitlements = resetEntitlements
+        self.observedZeroResetCredits = providerID == .openAI && resetEntitlements.isEmpty && observedZeroResetCredits
         self.grokBotUsage = grokBotUsage
     }
 }

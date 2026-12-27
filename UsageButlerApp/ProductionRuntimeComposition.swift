@@ -20,6 +20,9 @@ struct ProductionRuntimeComposition {
     let quotaAlertService: QuotaAlertService?
     let larkProcessClient: OneShotChildProcessClient?
     let larkQuotaAlertStatusReader: LarkCLIQuotaAlertStatusReader?
+    let larkNotifier: LarkCLIQuotaAlertNotifier?
+    let wakeupCLI: WakeupCLI
+    let agy: AntigravityQuotaQuery
 }
 
 enum ProductionRuntimeCompositionError: Error {
@@ -53,25 +56,23 @@ enum ProductionRuntimeFactory {
             explicitProxyEnvironment: allowlistedProxyEnvironment
         )
 
+        func selected(_ name: String, _ id: ProviderID) -> URL? {
+            try? locator.locate(executableName: name,
+                explicitUserFileURL: explicitExecutableURL(providerID: id, defaults: defaults),
+                pathEntries: pathEntries).resolvedFileURL
+        }
+        let codex = selected("codex", .openAI)
+        let mmx = selected("mmx", .miniMax)
+        let agy = AntigravityQuotaQuery()
         let openAIAdapter = makeOpenAIAdapter(
-            locator: locator,
-            pathEntries: pathEntries,
             homeDirectoryURL: homeDirectoryURL,
             explicitProxyEnvironment: allowlistedProxyEnvironment,
-            explicitExecutableURL: explicitExecutableURL(
-                providerID: .openAI,
-                defaults: defaults
-            )
+            executableURL: codex
         )
         let miniMaxAdapter = makeMiniMaxAdapter(
             diagnostics: diagnosticJournal,
-            locator: locator,
-            pathEntries: pathEntries,
             childEnvironment: childEnvironment,
-            explicitExecutableURL: explicitExecutableURL(
-                providerID: .miniMax,
-                defaults: defaults
-            )
+            executableURL: mmx
         )
         let arkAdapter = makeArkAdapter(
             locator: locator,
@@ -167,7 +168,8 @@ enum ProductionRuntimeFactory {
         let (
             quotaAlertService,
             larkProcessClient,
-            larkQuotaAlertStatusReader
+            larkQuotaAlertStatusReader,
+            larkNotifier
         ) = makeQuotaAlertService(
             locator: locator,
             pathEntries: pathEntries,
@@ -190,7 +192,10 @@ enum ProductionRuntimeFactory {
             memoryHistoryStore: memoryHistoryStore(),
             quotaAlertService: quotaAlertService,
             larkProcessClient: larkProcessClient,
-            larkQuotaAlertStatusReader: larkQuotaAlertStatusReader
+            larkQuotaAlertStatusReader: larkQuotaAlertStatusReader,
+            larkNotifier: larkNotifier,
+            wakeupCLI: WakeupCLI(codex: codex, miniMax: mmx, environment: childEnvironment, agy: agy),
+            agy: agy
         )
     }
 
@@ -205,13 +210,15 @@ enum ProductionRuntimeFactory {
     ) -> (
         QuotaAlertService?,
         OneShotChildProcessClient?,
-        LarkCLIQuotaAlertStatusReader?
+        LarkCLIQuotaAlertStatusReader?,
+        LarkCLIQuotaAlertNotifier?
     ) {
         var channels: [QuotaAlertChannel] = [
             QuotaAlertChannel(id: "system", notifier: SystemQuotaAlertNotifier())
         ]
         var larkProcessClient: OneShotChildProcessClient?
         var larkStatusReader: LarkCLIQuotaAlertStatusReader?
+        var larkNotifier: LarkCLIQuotaAlertNotifier?
         let defaultsBox = SendableUserDefaults(defaults: defaults)
 
         if let childEnvironment,
@@ -240,6 +247,7 @@ enum ProductionRuntimeFactory {
                     defaultsBox.defaults.string(forKey: ProviderPreferenceKey.larkQuotaAlertChatID)
                 }
             )
+            larkNotifier = notifier
             channels.append(
                 QuotaAlertChannel(
                     id: "lark",
@@ -257,15 +265,13 @@ enum ProductionRuntimeFactory {
                     ?? true
             }
         )
-        return (service, larkProcessClient, larkStatusReader)
+        return (service, larkProcessClient, larkStatusReader, larkNotifier)
     }
 
     private static func makeOpenAIAdapter(
-        locator: CLIExecutableLocator,
-        pathEntries: [String],
         homeDirectoryURL: URL,
         explicitProxyEnvironment: [String: String],
-        explicitExecutableURL: URL?
+        executableURL: URL?
     ) -> any ProviderAdapter {
         let capabilities = ProviderCapabilities(
             contractVersion: openAIContractVersion,
@@ -273,11 +279,7 @@ enum ProductionRuntimeFactory {
             hasOfficialDocumentation: true,
             allowsExecutableSelection: true
         )
-        guard let executable = try? locator.locate(
-            executableName: "codex",
-            explicitUserFileURL: explicitExecutableURL,
-            pathEntries: pathEntries
-        ) else {
+        guard let executableURL else {
             return UnavailableRuntimeProviderAdapter(
                 id: .openAI,
                 capabilities: capabilities,
@@ -295,7 +297,7 @@ enum ProductionRuntimeFactory {
         )
         let transport = OpenAIAppServerTransport(
             configuration: OpenAIAppServerTransportConfiguration(
-                executableURL: executable.resolvedFileURL,
+                executableURL: executableURL,
                 homeDirectoryURL: homeDirectoryURL,
                 sourceIdentity: sourceIdentity,
                 explicitProxyEnvironment: explicitProxyEnvironment
@@ -309,10 +311,8 @@ enum ProductionRuntimeFactory {
 
     private static func makeMiniMaxAdapter(
         diagnostics: any ProviderDiagnosticRecording,
-        locator: CLIExecutableLocator,
-        pathEntries: [String],
         childEnvironment: MinimalChildEnvironment?,
-        explicitExecutableURL: URL?
+        executableURL: URL?
     ) -> any ProviderAdapter {
         let capabilities = ProviderCapabilities(
             contractVersion: MiniMaxDomainContract.quotaContractVersion,
@@ -327,11 +327,7 @@ enum ProductionRuntimeFactory {
                 failure: environmentFailure(providerID: .miniMax)
             )
         }
-        guard let executable = try? locator.locate(
-            executableName: "mmx",
-            explicitUserFileURL: explicitExecutableURL,
-            pathEntries: pathEntries
-        ) else {
+        guard let executableURL else {
             return UnavailableRuntimeProviderAdapter(
                 id: .miniMax,
                 capabilities: capabilities,
@@ -340,13 +336,13 @@ enum ProductionRuntimeFactory {
         }
         return MiniMaxProviderAdapter(
             processClient: OneShotChildProcessClient(),
-            executableURL: executable.resolvedFileURL,
+            executableURL: executableURL,
             environment: childEnvironment.variables,
             cliVersion: .unverified,
             region: .unverified,
             catalogID: .unverified,
             diagnostics: diagnostics,
-            diagnosticIdentity: { DiagnosticCLIIdentity.read(executable: executable.resolvedFileURL) }
+            diagnosticIdentity: { DiagnosticCLIIdentity.read(executable: executableURL) }
         )
     }
 

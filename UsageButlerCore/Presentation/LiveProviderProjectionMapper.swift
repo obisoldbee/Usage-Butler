@@ -518,8 +518,7 @@ public enum LiveProviderProjectionMapper {
 
         return Stage3QuotaMetricProjection(
             id: stableMetricID(MetricID(sourceIdentity: summary.provenance.sourceIdentity)),
-            title: nonEmpty(selectedDetail?.title) ?? "重置权益",
-            windowBadge: "重置权益",
+            title: "重置权益",
             value: .entitlement(availableCount: availableCount),
             event: selectedDetail?.expiresAt.map {
                 Stage3TimeEvent(

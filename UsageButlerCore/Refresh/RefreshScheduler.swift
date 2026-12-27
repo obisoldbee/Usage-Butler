@@ -125,6 +125,18 @@ public actor RefreshScheduler {
             deadline = baseDeadline
         }
 
+        return arm(key: key, generation: generation, deadline: deadline, reason: reason, handler: handler)
+    }
+
+    // A one-off check must not restart the interval or add retry jitter twice.
+    func resume(_ previous: RefreshScheduleToken, handler: @escaping Handler) -> RefreshScheduleToken? {
+        guard acceptsSchedules, pending[previous.key] == nil else { return nil }
+        return arm(key: previous.key, generation: advanceGeneration(for: previous.key),
+                   deadline: previous.deadline, reason: previous.reason, handler: handler)
+    }
+
+    private func arm(key: RefreshScheduleKey, generation: UInt64, deadline: MonotonicInstant,
+                     reason: ScheduledRefreshReason, handler: @escaping Handler) -> RefreshScheduleToken {
         let token = RefreshScheduleToken(
             key: key,
             generation: generation,
@@ -146,8 +158,14 @@ public actor RefreshScheduler {
     }
 
     public func cancel(key: RefreshScheduleKey) {
-        pending.removeValue(forKey: key)?.task.cancel()
+        _ = suspend(key: key)
+    }
+
+    func suspend(key: RefreshScheduleKey) -> RefreshScheduleToken? {
+        let previous = pending.removeValue(forKey: key)
+        previous?.task.cancel()
         _ = advanceGeneration(for: key)
+        return previous?.token
     }
 
     public func cancel(token: RefreshScheduleToken) {

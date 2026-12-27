@@ -4,6 +4,186 @@ import XCTest
 @testable import UsageButlerDomain
 
 final class ProviderControllerTests: XCTestCase {
+    func testWakeupCannotQueryAfterGrantChangesWhileEarlierManualReadDrains() async throws {
+        for provider in [ProviderID.openAI, .miniMax] {
+            let t: ResetAutoWakeupTarget = provider == .openAI ? .openAICodex : .miniMaxGeneral
+            let suite = UUID().uuidString, clock = TestClock()
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let grants = WakeupGrants(defaults), at = ControllerFixture.fixedDate
+            let grant = grants.snapshot(t)
+            let source = ProviderSourceIdentity(providerID: provider, adapterID: "offline", executableIdentity: "stub",
+                                                cliVersion: "1", schemaVersion: "1", contractVersion: "1")
+            func data(_ seconds: Double) -> ProviderQuotaData {
+                .init(providerID: provider, source: source, fetchedAt: at.addingTimeInterval(seconds),
+                      products: [], balances: [], resetEntitlements: [])
+            }
+            let discovery = SuccessfulProviderDiscovery(providerID: provider,
+                authority: .init(source: source, operationID: "stub"), observedAt: at,
+                connection: .connected, authentication: .healthy(.init(authority: .initialDetection, observedAt: at)),
+                presence: .entitled)
+            let capabilities = ProviderCapabilities(contractVersion: "1", loginMethod: provider == .openAI ? nil : .oauth,
+                hasOfficialDocumentation: true, allowsExecutableSelection: false)
+            let adapter = FakeProviderAdapter(id: provider, capabilities: capabilities,
+                discoveryResults: [.success(discovery)], readResults: [.success(data(50))])
+            let controller = try ProviderController(initialState: ProviderBootstrap.initialState(
+                id: provider, capabilities: capabilities, now: at), initiallyEnabled: true,
+                adapter: adapter, cache: FakeProviderQuotaCache(), clock: clock,
+                scheduler: RefreshScheduler(clock: clock), policy: recoveryPolicy(.manualOnly))
+            await controller.send(.start)
+            if provider == .openAI {
+                let login = await controller.send(.login), attempted = await adapter.loginMethods
+                XCTAssertEqual(login, .rejected(.unsupportedLogin))
+                XCTAssertTrue(attempted.isEmpty)
+            }
+            await adapter.blockNextRead()
+            let manual = Task { await controller.send(.refresh(.manual(scope: .provider))) }
+            await adapter.waitUntilReadIsBlocked()
+            await clock.blockNextReading()
+            let recheck = Task {
+                await controller.recheckAfterWakeup { _ in grants.snapshot(t) == grant }
+            }
+            await clock.waitUntilReadingIsBlocked()
+            grants.invalidate(t)
+            grants.invalidate(t)
+            XCTAssertNotEqual(grant, grants.snapshot(t))
+            await clock.resumeReading()
+            await adapter.resumeRead(with: .success(data(0)))
+            let normal = await manual.value, result = await recheck.value
+            let calls = await adapter.readScopes.count
+            let live = await controller.currentWakeupData()
+            print("drain \(provider) manual=\(normal) reads=\(calls) accepted=\(result != nil)")
+            XCTAssertEqual(normal, .completed)
+            XCTAssertEqual(calls, 1)
+            XCTAssertNil(result)
+            XCTAssertEqual(live?.fetchedAt, at)
+            await controller.send(.shutdown)
+        }
+    }
+
+    func testWakeupCannotDisplaceAnExistingRetryOrChangeItsDeadline() async throws {
+        let clock = TestClock()
+        let first = ControllerFixture.quotaData()
+        let fresh = ControllerFixture.quotaData(fetchedAt: first.fetchedAt.addingTimeInterval(40))
+        let adapter = FakeProviderAdapter(id: .ark, capabilities: ControllerFixture.capabilities,
+            discoveryResults: [.success(ControllerFixture.discovery())],
+            readResults: [.success(first), .failure(ControllerFixture.failure(retryClass: .backoff)), .success(fresh)])
+        let policy = RefreshPolicy(cadence: .automatic(interval: .seconds(300)), manualCooldown: .seconds(30),
+                                   retryBackoff: [.seconds(60)], shutdownGrace: .seconds(2))
+        let (controller, scheduler) = try makeController(adapter: adapter, cache: FakeProviderQuotaCache(),
+                                                         clock: clock, policy: policy)
+        await controller.send(.start)
+        await controller.send(.refresh(.manual(scope: .provider)))
+        let key = RefreshScheduleKey(providerID: .ark, scope: .provider)
+        let before = await scheduler.scheduledToken(for: key)
+        let token = try XCTUnwrap(before)
+        XCTAssertEqual(token.reason, .refreshRetry(attempt: 1, initiatedBy: .manual))
+        await clock.advance(by: .seconds(10))
+        let value = await controller.recheckAfterWakeup()
+        XCTAssertEqual(value, fresh)
+        let after = await scheduler.scheduledToken(for: key)
+        XCTAssertEqual(after?.deadline, token.deadline)
+        XCTAssertEqual(after?.reason, token.reason)
+        let gate = await controller.projection().state.refresh.gate
+        XCTAssertEqual(gate, .backoff(until: token.deadline, attempt: 1))
+        await controller.send(.shutdown)
+    }
+
+    func testPostReplyManualReadWinsGenerationDuringClockBarrier() async throws {
+        let clock = TestClock()
+        let old = ControllerFixture.quotaData()
+        let fresh = ControllerFixture.quotaData(fetchedAt: old.fetchedAt.addingTimeInterval(60))
+        let adapter = FakeProviderAdapter(id: .ark, capabilities: ControllerFixture.capabilities,
+            discoveryResults: [.success(ControllerFixture.discovery())], readResults: [.success(fresh)])
+        let policy = RefreshPolicy(cadence: .manualOnly, manualCooldown: .seconds(30),
+                                   retryBackoff: [.seconds(60)], shutdownGrace: .seconds(2))
+        let (controller, _) = try makeController(adapter: adapter, cache: FakeProviderQuotaCache(),
+                                                 clock: clock, policy: policy)
+        await controller.send(.start)
+        await adapter.blockNextRead()
+        let earlier = Task { await controller.send(.refresh(.manual(scope: .provider))) }
+        await adapter.waitUntilReadIsBlocked()
+        await clock.blockNextReading()
+        let recheck = Task { await controller.recheckAfterWakeup() }
+        await clock.waitUntilReadingIsBlocked()
+        await adapter.resumeRead(with: .success(old))
+        _ = await earlier.value
+        await clock.advance(by: .seconds(29))
+        guard case .deferred(.cooldown) = await controller.send(.refresh(.manual(scope: .provider))) else {
+            await clock.resumeReading()
+            return XCTFail("Cooldown must apply at 29 seconds")
+        }
+        await clock.advance(by: .seconds(1))
+        let manual = await controller.send(.refresh(.manual(scope: .provider)))
+        await clock.resumeReading()
+        let result = await recheck.value
+        let scopes = await adapter.readScopes
+        print("post-reply barrier: manual=\(manual), reads=\(scopes.count), reused=\(result == fresh)")
+        XCTAssertEqual(manual, .completed)
+        XCTAssertEqual(result, fresh)
+        XCTAssertEqual(scopes, [.provider, .provider])
+        await controller.send(.shutdown)
+    }
+
+    func testWakeupWaitsForOlderReadThenStartsOneNewReadEvenIfOlderTimestampAdvanced() async throws {
+        let product = ProviderScope.product(.init(providerID: .ark, sourceProductID: "fixture"))
+        for (scope, success) in [(ProviderScope.provider, true), (.provider, false), (product, true)] {
+            let clock = TestClock()
+            let old = ControllerFixture.quotaData()
+            let fresh = ControllerFixture.quotaData(fetchedAt: old.fetchedAt.addingTimeInterval(60))
+            let adapter = FakeProviderAdapter(id: .ark, capabilities: ControllerFixture.capabilities,
+                discoveryResults: [.success(ControllerFixture.discovery())],
+                readResults: [success ? .success(fresh) : .failure(ControllerFixture.failure(retryClass: .backoff))])
+            let (controller, _) = try makeController(adapter: adapter, cache: FakeProviderQuotaCache(),
+                clock: clock, policy: recoveryPolicy(.manualOnly))
+            await controller.send(.start)
+            await adapter.blockNextRead()
+            let earlier = Task { await controller.send(.refresh(.manual(scope: scope))) }
+            await adapter.waitUntilReadIsBlocked()
+            await clock.blockNextReading()
+            let afterReply = Task { await controller.recheckAfterWakeup() }
+            await clock.waitUntilReadingIsBlocked()
+            await clock.resumeReading()
+            let before = await adapter.readScopes
+            XCTAssertEqual(before, [scope])
+            await adapter.resumeRead(with: .success(old))
+            _ = await earlier.value
+            let result = await afterReply.value
+            XCTAssertEqual(result?.fetchedAt, success ? fresh.fetchedAt : nil)
+            let scopes = await adapter.readScopes
+            XCTAssertEqual(scopes, [scope, .provider])
+            print("offline provider: pre-reply reads=\(before.count) total=\(scopes.count) fresh=\(result != nil)")
+            await controller.send(.shutdown)
+        }
+    }
+
+    func testWakeupRecheckCommitsFreshValueWithinManualCooldownAndRetainsTheGate() async throws {
+        let first = ControllerFixture.quotaData()
+        let second = ControllerFixture.quotaData(fetchedAt: first.fetchedAt.addingTimeInterval(2))
+        let adapter = FakeProviderAdapter(id: .ark, capabilities: ControllerFixture.capabilities,
+            discoveryResults: [.success(ControllerFixture.discovery())],
+            readResults: [.success(first), .success(second), .failure(ControllerFixture.failure(retryClass: .backoff))])
+        let policy = RefreshPolicy(cadence: .manualOnly, manualCooldown: .seconds(20),
+                                   retryBackoff: [.seconds(60)], shutdownGrace: .seconds(2))
+        let (controller, _) = try makeController(adapter: adapter, cache: FakeProviderQuotaCache(), clock: TestClock(), policy: policy)
+        await controller.send(.start)
+        await controller.send(.refresh(.manual(scope: .provider)))
+        let fresh = await controller.recheckAfterWakeup()
+        XCTAssertEqual(fresh?.fetchedAt, second.fetchedAt)
+        guard case .deferred(.cooldown) = await controller.send(.refresh(.manual(scope: .provider))) else {
+            return XCTFail("A wakeup recheck must not clear the manual cooldown")
+        }
+        let failed = await controller.recheckAfterWakeup()
+        XCTAssertNil(failed)
+        let gate = await controller.projection().state.refresh.gate
+        guard case .cooldown = gate else { return XCTFail("Failed recheck changed manual cooldown to \(gate)") }
+        await controller.send(.setEnabled(false))
+        let disabled = await controller.recheckAfterWakeup()
+        XCTAssertNil(disabled)
+        let calls = await adapter.readScopes
+        XCTAssertEqual(calls.count, 3)
+    }
+
     func testFirstSuccessPatchWithoutCacheCommitsCachesAndSchedulesAutomaticRefresh() async throws {
         let clock = TestClock()
         let fetchedAt = ControllerFixture.fixedDate.addingTimeInterval(10)
@@ -822,6 +1002,12 @@ final class ProviderControllerTests: XCTestCase {
         }
         XCTAssertTrue(readCompleted)
 
+        // Publishing lastGood precedes scheduling. Saving this same read
+        // happens after scheduling, independent of the token under test.
+        let committed = await eventually { await cache.savedData.first?.fetchedAt == refreshed.fetchedAt }
+        XCTAssertTrue(committed)
+        let initialReads = await adapter.readScopes
+        XCTAssertEqual(initialReads, [.provider])
         let rearmedSchedules = await scheduler.scheduledTokens(providerID: .ark)
         XCTAssertEqual(rearmedSchedules.count, 1)
         XCTAssertEqual(rearmedSchedules.first?.reason, .automatic)
@@ -829,6 +1015,32 @@ final class ProviderControllerTests: XCTestCase {
             rearmedSchedules.first?.deadline.nanoseconds,
             120_000_000_000
         )
+
+        let next = ControllerFixture.quotaData(
+            fetchedAt: ControllerFixture.fixedDate.addingTimeInterval(120)
+        )
+        await adapter.enqueueRead(.success(next))
+        await clock.advance(to: 120_000_000_000)
+        let nextCommitted = await eventually { await cache.savedData.last?.fetchedAt == next.fetchedAt }
+        XCTAssertTrue(nextCommitted)
+        let projection = await controller.projection()
+        XCTAssertEqual(projection.state.lastGood?.fetchedAt, next.fetchedAt)
+        let reads = await adapter.readScopes
+        XCTAssertEqual(reads, [.provider, .provider])
+        let scheduled = await scheduler.scheduledTokens(providerID: .ark)
+        XCTAssertEqual(scheduled.count, 1)
+        XCTAssertEqual(scheduled.first?.reason, .automatic)
+        XCTAssertEqual(scheduled.first?.deadline.nanoseconds, 180_000_000_000)
+
+        let reset = await controller.send(.setRefreshPolicy(manualPolicy))
+        XCTAssertEqual(reset, .completed)
+        let remaining = await scheduler.scheduledTokens(providerID: .ark)
+        XCTAssertTrue(remaining.isEmpty)
+        let saved = await cache.savedData
+        XCTAssertEqual(saved.map(\.fetchedAt), [refreshed.fetchedAt, next.fetchedAt])
+        print("manual cadence", firstToken.deadline.nanoseconds, rearmedSchedules.map(\.deadline.nanoseconds),
+              scheduled.map(\.deadline.nanoseconds), "reads", initialReads.count, reads.count,
+              "saved", saved.map(\.fetchedAt.timeIntervalSince1970), "manual pending", remaining.count)
     }
 
     func testPolicyUpdateDoesNotCancelInFlightReadOrRearmManualOnlyTimer() async throws {
@@ -2053,6 +2265,32 @@ final class ProviderControllerTests: XCTestCase {
         XCTAssertGreaterThan(changed.revision, initial.revision)
     }
 
+    func testCacheRemovalAcknowledgementRetiresOnlyTheClearedBaseline() async throws {
+        for succeeds in [false, true] {
+            let failure = ControllerFixture.failure(retryClass: .never, code: .permissionDenied,
+                                                     diagnosticCode: "cache.clear.permission_denied")
+            let adapter = FakeProviderAdapter(id: .ark, capabilities: ControllerFixture.capabilities,
+                                             discoveryResults: [.success(ControllerFixture.discovery())])
+            let cache = FakeProviderQuotaCache(clearResults: [succeeds ? .success(clearedAt: ControllerFixture.fixedDate, removedEntry: true) : .failure(failure)])
+            let (controller, _) = try makeController(adapter: adapter, cache: cache, clock: TestClock(),
+                                                      policy: recoveryPolicy(.manualOnly))
+            let ark = "metric|3:ark|synthetic", other = "metric|6:openai|synthetic"
+            let store = FakeQuotaAlertMarkerStore(stored: [ark: "prior", other: "retained"])
+            let service = QuotaAlertService(channels: [], markerStore: store, isAlertsEnabled: { true })
+            let rejected = await controller.clearQuotaCache(alerts: service)
+            XCTAssertEqual(rejected, .notAccepted)
+            _ = await controller.send(.start)
+            let outcome = await controller.clearQuotaCache(alerts: service)
+            let markers = await store.stored
+            XCTAssertEqual(markers[ark], succeeds ? nil : "prior")
+            XCTAssertEqual(markers[other], "retained")
+            XCTAssertEqual(outcome, succeeds ? .cleared : .failed)
+            print("cache rejected=\(rejected.rawValue) acknowledged=\(outcome.rawValue) preservedOther=\(markers[other] != nil)")
+        }
+        XCTAssertEqual(QuotaCacheClearStatus(.joined(generation: 2)), .pending)
+        XCTAssertEqual(QuotaCacheClearStatus(.cancelled), .unknown)
+    }
+
     func testClearCacheRemovesRetainedProjectionWithoutChangingConnectionOrPreferences() async throws {
         let clock = TestClock()
         let cached = ControllerFixture.quotaData(
@@ -2131,7 +2369,7 @@ final class ProviderControllerTests: XCTestCase {
 
         _ = await controller.send(.start)
         let outcome = await controller.send(.clearCache)
-        XCTAssertEqual(outcome, .completed)
+        XCTAssertEqual(QuotaCacheClearStatus(outcome), .failed)
 
         let after = await controller.projection()
         XCTAssertEqual(after.state.lastGood, cached)
@@ -2388,7 +2626,7 @@ final class ProviderControllerTests: XCTestCase {
         let oldRead = Task { await controller.send(.refresh(.manual(scope: .provider))) }
         await adapter.waitUntilReadIsBlocked()
         let clear = await controller.send(.clearCache)
-        XCTAssertEqual(clear, .completed)
+        XCTAssertEqual(QuotaCacheClearStatus(clear), .failed)
         let after = await controller.projection()
         XCTAssertEqual(after.state.lastGood, initial)
         XCTAssertEqual(after.state.persistence, .degraded(failure))

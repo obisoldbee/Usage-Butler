@@ -150,6 +150,7 @@ enum QuotaAlertFixture {
         resetAt: Date?,
         productID: String = "codex",
         windowKind: QuotaWindowKind = .weekly,
+        duration: TimeInterval? = nil,
         isFresh: Bool = true
     ) -> ProviderQuotaData {
         let providerID = ProviderID.openAI
@@ -185,7 +186,7 @@ enum QuotaAlertFixture {
             sourceLabel: nil,
             window: QuotaWindow(
                 kind: windowKind,
-                duration: windowKind == .weekly ? 7 * 24 * 60 * 60 : nil,
+                duration: duration ?? (windowKind == .weekly ? 7 * 24 * 60 * 60 : nil),
                 startsAt: nil,
                 endsAt: resetAt,
                 timeEvent: resetAt.map {

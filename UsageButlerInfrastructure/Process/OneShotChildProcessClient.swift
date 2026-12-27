@@ -20,6 +20,12 @@ public actor OneShotChildProcessClient: ChildProcessClient {
     public func run(
         _ request: ChildProcessRequest
     ) async -> Result<ChildProcessOutput, ProviderFailure> {
+        await run(request, authorizedBy: nil)
+    }
+
+    public func run(
+        _ request: ChildProcessRequest, authorizedBy check: (@Sendable () async -> Bool)?
+    ) async -> Result<ChildProcessOutput, ProviderFailure> {
         guard acceptsNewChildren else {
             return .failure(ProcessFailure.shutdown())
         }
@@ -35,7 +41,7 @@ public actor OneShotChildProcessClient: ChildProcessClient {
         activeExecutions[executionID] = execution
 
         let result = await withTaskCancellationHandler {
-            await execution.execute()
+            await execution.execute(authorizedBy: check)
         } onCancel: {
             execution.cancelFromAnyContext()
         }
@@ -85,6 +91,7 @@ private actor ManagedProcessExecution {
 
     private var processBox: SendableProcessBox?
     private var processID: pid_t?
+    private var ownedGroup: pid_t?
     private var terminationTask: Task<ProcessTerminationSnapshot, Never>?
     private var timeoutTask: Task<Void, Never>?
     private var forceKillTask: Task<Void, Never>?
@@ -108,7 +115,7 @@ private actor ManagedProcessExecution {
         return processID
     }
 
-    func execute() async -> Result<ChildProcessOutput, ProviderFailure> {
+    func execute(authorizedBy check: (@Sendable () async -> Bool)?) async -> Result<ChildProcessOutput, ProviderFailure> {
         defer { completionSignal.signal() }
         if let requestedStop {
             return .failure(ProcessFailure.forStopReason(requestedStop))
@@ -129,6 +136,7 @@ private actor ManagedProcessExecution {
         )
 
         process.executableURL = request.executableURL
+        if let directory = request.isolatedWorkingDirectory { process.currentDirectoryURL = directory }
         process.arguments = request.arguments
         // Assignment replaces Foundation's inherited environment. No parent values are merged.
         process.environment = request.environment
@@ -178,7 +186,11 @@ private actor ManagedProcessExecution {
         }
 
         do {
+            if let check {
+                guard await check(), requestedStop == nil, !Task.isCancelled else { throw CancellationError() }
+            }
             try process.run()
+            QuotaAlertAttempt.didStart?()
         } catch {
             ProcessIO.closeQuietly(standardOutputPipe.fileHandleForWriting)
             ProcessIO.closeQuietly(standardErrorPipe.fileHandleForWriting)
@@ -188,11 +200,18 @@ private actor ManagedProcessExecution {
             }
             _ = await outputReader.value
             _ = await errorReader.value
+            if error is CancellationError { return .failure(ProcessFailure.forStopReason(requestedStop ?? .cancelled)) }
             return .failure(ProcessFailure.launch(error))
         }
 
         self.processBox = processBox
         processID = process.processIdentifier
+        // Foundation spawns a new process group on macOS. Only ever address a
+        // group proven to be led by our child and distinct from our own.
+        if request.isolatedWorkingDirectory != nil, let pid = processID, pid > 1,
+           getpgid(pid) == pid, pid != getpgrp() {
+            ownedGroup = pid
+        }
 
         // The child inherited duplicates during spawn; closing the parent's unused ends is
         // necessary for EOF and for a blocked stdin writer to unblock after child termination.
@@ -302,6 +321,9 @@ private actor ManagedProcessExecution {
     private func requestStop(_ reason: ProcessStopReason) {
         guard requestedStop == nil else { return }
         requestedStop = reason
+        if let group = ownedGroup, group != getpgrp() {
+            _ = Darwin.kill(-group, SIGKILL)
+        }
         ioCancellation?.cancel()
 
         guard
@@ -312,6 +334,10 @@ private actor ManagedProcessExecution {
             return
         }
 
+        if request.isolatedWorkingDirectory != nil {
+            forceKillIfStillOwnedAndRunning(processID)
+            return
+        }
         processBox.process.terminate()
         let grace = terminationGracePeriod
         forceKillTask = Task { [weak self] in

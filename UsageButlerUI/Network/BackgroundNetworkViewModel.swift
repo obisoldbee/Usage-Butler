@@ -18,6 +18,7 @@ public final class BackgroundNetworkViewModel: ObservableObject {
     @Published public var registration = "unknown"
     @Published public var status: BackgroundNetworkStatus?
     @Published public var desired = false
+    @Published public var collectionEnabled = false
     @Published public var changing = false
     @Published public var serviceIssue: String?
     @Published public var configuredRule = HistoryUploadRule()
@@ -78,10 +79,12 @@ public final class BackgroundNetworkViewModel: ObservableObject {
     }
     public var serviceTitle: String {
         if changing { return "正在更新后台状态…" }
+        if !collectionEnabled && desired && serviceIssue == nil { return "总开关已关闭，保留后台记录偏好" }
         if registration == "requiresApproval" { return "等待系统允许后台运行" }
         if serviceIssue != nil || status?.coverage.issue != nil { return "后台暂不可用，请刷新状态重试" }
         if registration == "notFound" { return "后台组件不可用" }
-        if registration == "notRegistered" { return "后台记录已停止" }
+        if registration == "notRegistered" { return desired ? "后台未注册，请手动启用" : "后台记录已停止" }
+        if !desired { return "后台记录已关闭" }
         guard let status else { return "正在连接后台…" }
         if let seconds = status.recoverySeconds { return "后台暂时中断，约\((seconds + 59) / 60)分钟后重试" }
         switch status.sourceState {

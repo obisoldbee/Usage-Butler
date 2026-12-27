@@ -1,9 +1,51 @@
 import Foundation
 import UsageButlerDomain
 import XCTest
+@testable import UsageButlerCore
 @testable import UsageButlerProviders
 
 final class OpenAIQuotaDomainMapperTests: XCTestCase {
+    @MainActor
+    func testDelayedZeroIsScopedAtSubmissionEvenWhenAnotherAccountIsVisibleBeforeWriting() async throws {
+        for interrupted in [false, true] {
+            let suite = UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let store = ControlledQuotaAlertMarkerStore(holdsLoads: true)
+            let channel = FakeQuotaAlertNotifier(id: "system")
+            func make() async -> (QuotaAlertService, WakeupCoordinator) {
+                let coordinator = WakeupCoordinator(defaults: defaults, ledgerURL: FileManager.default.temporaryDirectory.appendingPathComponent(suite),
+                    runners: [:], load: { .init() }, current: { _ in nil }, refresh: { _ in XCTFail(); return nil },
+                    notify: { _, _ in XCTFail(); return .unsent })
+                let service = QuotaAlertService(channels: [.init(id: "system", notifier: channel)],
+                                                 markerStore: store, isAlertsEnabled: { true })
+                await service.attachWakeup(coordinator, destination: { nil })
+                return (service, coordinator)
+            }
+            func sample(_ count: Int, _ t: Int) throws -> ProviderProjection {
+                let value = #"{"rateLimitsByLimitId":{},"rateLimitResetCredits":{"availableCount":\#(count)}}"#
+                let data = try OpenAIQuotaDomainMapper.map(account: nil, rateLimits: parsedRateLimits(value),
+                    source: providerSource(), fetchedAt: Date(timeIntervalSince1970: Double(t))).data
+                return QuotaAlertFixture.projection(lastGood: data, revision: UInt64(t))
+            }
+            let (old, model) = await make()
+            var feed = await old.makeFeed()
+            let pending = feed.submit(.provider(try sample(0, 1)))
+            await store.waitUntilLoadIsBlocked()
+            model.invalidate(.openAI, newAccount: interrupted)
+            await store.releaseRemainingLoads()
+            _ = await pending.value
+            await old.shutdown()
+            let (next, _) = await make()
+            var counts = [Int]()
+            for (step, count) in [1, 0, 1, 1].enumerated() {
+                await next.receive(try sample(count, step + 2))
+                counts.append(await channel.payloads.count)
+            }
+            print("credits delayed interrupted=\(interrupted) recoveries=\(counts)")
+            XCTAssertEqual(counts, interrupted ? [0, 0, 1, 1] : [1, 1, 2, 2])
+        }
+    }
+
     func testMapperPreservesSourceIdentityRawUsedPercentAndPresentationDerivation() throws {
         let fetchedAt = Date(timeIntervalSince1970: 1_786_300_000)
         let source = providerSource()
@@ -134,6 +176,43 @@ final class OpenAIQuotaDomainMapperTests: XCTestCase {
         )
     }
 
+    func testResetCreditAlternativesAndUnidentifiedDetailDoNotInventSourceIDs() throws {
+        let alternate = #"[{"id":"alternative","status":"available","expiresAt":500}]"#
+        let unidentified = #"{"status":"available","expiresAt":200}"#
+        let mixed = #"[null,{"id":"used","status":"consumed","expiresAt":120},\#(unidentified),{"id":"ok","status":"available","expiresAt":300}]"#
+        for (credits, expectedDate, expectedID) in [
+            ("null", 500, "alternative"), ("[]", 0, ""), ("{}", 0, ""),
+            ("[\(unidentified)]", 200, ""), (mixed, 200, "ok")
+        ] {
+            let projected = try parsedRateLimits(#"""
+            {"rateLimitsByLimitId":{},"rateLimitResetCredits":{
+              "availableCount":1,"credits":\#(credits),"details":\#(alternate)}}
+            """#)
+            let summary = try XCTUnwrap(projected.resetCredits)
+            if case let .detail(selected) = summary.display {
+                XCTAssertEqual(selected.expiresAt, Int64(expectedDate))
+            } else {
+                XCTAssertEqual(summary.display, .countOnly)
+                XCTAssertEqual(expectedDate, 0)
+            }
+            let mapping = try OpenAIQuotaDomainMapper.map(
+                account: nil, rateLimits: projected, source: providerSource(), fetchedAt: Date(timeIntervalSince1970: 100))
+            let result = try XCTUnwrap(mapping.data.resetEntitlements.first)
+            XCTAssertEqual(result.availableCount, 1)
+            XCTAssertTrue(mapping.resetEntitlementsAreAuthoritative)
+            let available = (result.details ?? []).filter { $0.status == "available" }
+            XCTAssertEqual(available.map(\.sourceID), expectedID.isEmpty ? [] : [expectedID])
+            if expectedID.isEmpty {
+                XCTAssertEqual(mapping.resetEntitlementPresentation, .countOnly)
+            } else {
+                guard case let .detail(item) = mapping.resetEntitlementPresentation else { return XCTFail("date lost") }
+                XCTAssertEqual(item.sourceID, expectedID)
+                XCTAssertEqual(item.expiresAt, Date(timeIntervalSince1970: expectedID == "ok" ? 300 : 500))
+            }
+            print("reset fixture credits=\(credits) projected=\(expectedDate) domain=\(available.map(\.sourceID))")
+        }
+    }
+
     func testPositiveResetCountWithoutUsableDetailsRemainsCountOnly() throws {
         let projected = try parsedRateLimits(#"""
         {
@@ -242,6 +321,60 @@ final class OpenAIQuotaDomainMapperTests: XCTestCase {
         XCTAssertTrue(mapping.resetEntitlementsAreAuthoritative)
         XCTAssertTrue(mapping.data.resetEntitlements.isEmpty)
         XCTAssertEqual(mapping.diagnostics.invalidResetSummaryCount, 0)
+    }
+
+    func testResetCreditRecoveryUsesOnlyExplicitLiveZeroAndCurrentAvailableExpiry() async throws {
+        let zero = #"{"availableCount":0}"#, invalid = #"{"availableCount":-1}"#
+        let mixed = #"{"availableCount":2,"details":[{"id":"used","status":"consumed","expiresAt":50,"title":"private-used"},{"status":"available","expiresAt":100},{"id":"live","status":"AVAILABLE","expiresAt":300,"title":"private-current"},{"id":"other","status":"available"}]}"#
+        let positive = #"{"availableCount":1}"#
+        for path in ["first", "omitted", "invalid", "zero-missing", "restart", "switch", "source", "disabled", "cleared", "stale", "count", "off"] {
+            let store = FakeQuotaAlertMarkerStore(), channel = FakeQuotaAlertNotifier(id: "system")
+            func service(enabled: Bool = true) -> QuotaAlertService {
+                .init(channels: [.init(id: "system", notifier: channel)], markerStore: store, isAlertsEnabled: { enabled })
+            }
+            func snapshot(_ raw: String, _ at: Int, scope: String = "fixture-a", executable: String = "a") throws -> ProviderProjection {
+                let original = providerSource()
+                let source = ProviderSourceIdentity(providerID: .openAI, adapterID: original.adapterID, executableIdentity: executable,
+                    cliVersion: original.cliVersion, schemaVersion: original.schemaVersion, contractVersion: original.contractVersion,
+                    sessionScope: scope)
+                let body = #"{"rateLimitsByLimitId":{},"rateLimitResetCredits":\#(raw)}"#
+                let mapping = try OpenAIQuotaDomainMapper.map(account: nil, rateLimits: parsedRateLimits(body),
+                    source: source, fetchedAt: Date(timeIntervalSince1970: Double(at)))
+                if raw == zero { XCTAssertTrue(mapping.data.resetEntitlements.isEmpty) }
+                return QuotaAlertFixture.projection(lastGood: mapping.data, revision: UInt64(at))
+            }
+            let original = service()
+            if path != "first" {
+                let baseline = try snapshot(path == "omitted" ? "null" : path == "invalid" ? invalid : zero, 1)
+                if path == "stale" {
+                    let state = ProviderReducer.reduce(state: baseline.state, event: .cacheLoaded(try XCTUnwrap(baseline.state.lastGood)),
+                                                       now: Date(timeIntervalSince1970: 2))
+                    await original.receive(.init(revision: 2, isEnabled: true, phase: .running, state: state))
+                } else { await original.receive(baseline) }
+                if path == "cleared" {
+                    await original.cacheWasCleared(.openAI, through: 1)
+                    await original.receive(baseline)
+                }
+                if path == "disabled" { await original.receive(QuotaAlertFixture.projection(lastGood: baseline.state.lastGood, isEnabled: false)) }
+                if path == "zero-missing" {
+                    await original.receive(try snapshot("null", 2))
+                    await original.receive(try snapshot(invalid, 3))
+                }
+            }
+            let next = ["restart", "off"].contains(path) ? service(enabled: path != "off") : original
+            let raw = path == "count" ? positive : mixed
+            let scope = path == "switch" ? "fixture-b" : "fixture-a", executable = path == "source" ? "b" : "a"
+            await next.receive(try snapshot(raw, 4, scope: scope, executable: executable))
+            await service().receive(try snapshot(raw, 5, scope: scope, executable: executable))
+            let payloads = await channel.payloads
+            let expected = ["zero-missing", "restart", "count"].contains(path)
+            let records = QuotaAlertReceipt.history(in: try JSONEncoder().encode(await store.stored))
+            print("credits \(path) deliveries=\(payloads.count) records=\(records.count) expiry=\(records.first?.events?.first?.at.timeIntervalSince1970 ?? -1)")
+            XCTAssertEqual(payloads.map(\.title), expected ? ["OpenAI 重置权益已恢复"] : [], path)
+            XCTAssertEqual(records.count, expected ? 1 : 0, path)
+            XCTAssertEqual(records.first?.events?.first?.at, expected && path != "count" ? Date(timeIntervalSince1970: 300) : nil)
+            XCTAssertFalse(String(describing: records).contains("private-"))
+        }
     }
 
     private func parsedAccount(planType: String?) throws -> ParsedOpenAIAccount {

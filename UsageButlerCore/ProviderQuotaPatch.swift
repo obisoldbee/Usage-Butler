@@ -91,6 +91,7 @@ public struct ProviderQuotaPatch: Equatable, Sendable {
     public let fetchedAt: Date
     public let productCollectionMutation: QuotaProductCollectionMutation
     public let balanceMutation: QuotaCollectionMutation<QuotaBalance>
+    public let observedZeroResetCredits: Bool
     public let resetEntitlementMutation: QuotaCollectionMutation<ResetEntitlementSummary>
 
     public init(
@@ -99,7 +100,8 @@ public struct ProviderQuotaPatch: Equatable, Sendable {
         fetchedAt: Date,
         productCollectionMutation: QuotaProductCollectionMutation,
         balanceMutation: QuotaCollectionMutation<QuotaBalance>,
-        resetEntitlementMutation: QuotaCollectionMutation<ResetEntitlementSummary>
+        resetEntitlementMutation: QuotaCollectionMutation<ResetEntitlementSummary>,
+        observedZeroResetCredits: Bool = false
     ) {
         self.providerID = providerID
         self.source = source
@@ -107,6 +109,7 @@ public struct ProviderQuotaPatch: Equatable, Sendable {
         self.productCollectionMutation = productCollectionMutation
         self.balanceMutation = balanceMutation
         self.resetEntitlementMutation = resetEntitlementMutation
+        self.observedZeroResetCredits = observedZeroResetCredits && resetEntitlementMutation == .replace([])
     }
 
     public init(

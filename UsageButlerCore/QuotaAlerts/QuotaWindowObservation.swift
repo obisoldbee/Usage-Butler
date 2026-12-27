@@ -1,20 +1,53 @@
 import Foundation
+import CryptoKit
 import UsageButlerDomain
 
 /// A real window transition needs two comparable fresh reads. A timer, first
 /// read, moved future target, account switch or stale row cannot open a window.
 enum QuotaWindowObservation {
-    struct Sample: Codable {
+    static let antigravitySourceID = "antigravity"
+
+    private enum ExhaustionWindow {
+        case reportedStart
+        case fixedDuration(TimeInterval)
+
+        func isSuccessor(start: Date?, end: Date, of old: Sample, tolerance: TimeInterval) -> Bool {
+            switch self {
+            case .reportedStart:
+                guard let start, let priorStart = old.start else { return false }
+                return start > priorStart && start > old.at && abs(start.timeIntervalSince(old.end)) <= tolerance
+            case let .fixedDuration(duration):
+                // The CLI supplies a reset deadline but no start timestamp.
+                return abs(end.timeIntervalSince(old.end) - duration) <= tolerance
+            }
+        }
+    }
+
+    private struct Sample: Codable {
         let at: Date
         let start: Date?
         let end: Date
         let remaining: Decimal
         let stableSince: Date
-        // Optional for observations saved before 0.6.8. A stored zero is
-        // sufficient evidence when upgrading from the previous format.
-        let miniMaxReachedLimit: Bool?
-        let miniMaxResetPending: Bool?
-        var reachedLimit: Bool { miniMaxReachedLimit == true || remaining == 0 }
+        let reachedLimitInWindow: Bool?
+        let resetPending: Bool?
+        // Keep the on-disk keys from when only MiniMax used this policy.
+        // An older sample with a measured zero can still arm a reset.
+        private enum CodingKeys: String, CodingKey {
+            case at, start, end, remaining, stableSince
+            case reachedLimitInWindow = "miniMaxReachedLimit"
+            case resetPending = "miniMaxResetPending"
+        }
+
+        var reachedLimit: Bool { reachedLimitInWindow == true || remaining == 0 }
+    }
+
+    private static func previous(_ key: String, in markers: [String: String]) -> Sample? {
+        markers["quota-window-v1|" + key].flatMap { try? JSONDecoder().decode(Sample.self, from: Data($0.utf8)) }
+    }
+
+    static func previousEnd(_ key: String, in markers: [String: String]) -> Date? {
+        previous(key, in: markers)?.end
     }
 
     static func remaining(_ value: QuotaMetricValue) -> Decimal? {
@@ -65,50 +98,110 @@ enum QuotaWindowObservation {
                       let event = w.timeEvent, event.kind == .reset || event.kind == .refresh,
                       (w.endsAt ?? event.occursAt) > at,
                       w.startsAt.map({ $0 <= at && $0 < (w.endsAt ?? event.occursAt) }) ?? true else { continue }
-                let end = w.endsAt ?? event.occursAt
-                let observationKey = "quota-window-v1|" + key
-                let old = markers[observationKey].flatMap { try? JSONDecoder().decode(Sample.self, from: Data($0.utf8)) }
-                if let old, at <= old.at { continue }
-                let same = old.map { previous in
-                    guard abs(end.timeIntervalSince(previous.end)) <= 60 else { return false }
-                    guard miniMax else { return true }
-                    guard let start = w.startsAt, let priorStart = previous.start else { return false }
-                    return abs(start.timeIntervalSince(priorStart)) <= 60
-                } ?? false
-                let miniMaxResetDue: Bool
-                if miniMax, let old, let start = w.startsAt, let priorStart = old.start {
-                    // Only the immediate successor of an exhausted general window
-                    // qualifies. Never replay a reset after sleeping through it.
-                    miniMaxResetDue = same ? old.miniMaxResetPending == true :
-                        old.reachedLimit && old.at < old.end && at >= old.end &&
-                        start > priorStart && start > old.at && abs(start.timeIntervalSince(old.end)) <= 60
-                } else { miniMaxResetDue = false }
-                let current = Sample(at: at, start: w.startsAt, end: same ? (old?.end ?? end) : end,
-                                     remaining: left, stableSince: same ? (old?.stableSince ?? at) : at,
-                                     miniMaxReachedLimit: miniMax ? (left == 0 || (same && old?.reachedLimit == true)) : nil,
-                                     miniMaxResetPending: miniMaxResetDue && left == 0 ? true : nil)
-                if let encoded = try? JSONEncoder().encode(current) { markers[observationKey] = String(decoding: encoded, as: UTF8.self) }
-                if miniMax {
-                    if miniMaxResetDue && left > 0 { result.append(status) }
-                    continue
+                if observe(key: key, at: at, start: w.startsAt, end: w.endsAt ?? event.occursAt,
+                           remaining: left, kind: event.kind,
+                           exhaustionWindow: miniMax ? .reportedStart : nil, into: &markers) {
+                    result.append(status)
                 }
-                guard let old, !same, left > 0, old.at < old.end, at >= old.end,
-                      end.timeIntervalSince(old.end) > QuotaExhaustionTracker.resetCycleToleranceSeconds else { continue }
-                if let start = current.start, let previous = old.start {
-                    guard start > previous, start > old.at, start >= old.end.addingTimeInterval(-60) else { continue }
-                } else {
-                    // Refresh-only sources need actual replenishment. A previously full,
-                    // moving expiry needs a stable old boundary as corroboration.
-                    guard event.kind == .refresh ? left > old.remaining :
-                        (old.remaining < 100 || old.at.timeIntervalSince(old.stableSince) >= 120) else { continue }
-                }
-                result.append(status)
             }
         }
         return result
     }
 
+    static func antigravityResets(
+        _ snapshot: AntigravityQuotaSnapshot, into markers: inout [String: String]
+    ) -> [(group: String, window: AntigravityQuotaSnapshot.Window, remaining: Decimal, nextReset: Date)] {
+        let at = snapshot.importedAt
+        return snapshot.groups.flatMap { group in
+            group.buckets.compactMap { bucket in
+                guard let fraction = bucket.remainingFraction, (0...1).contains(fraction),
+                      let end = bucket.resetAt, end > at else { return nil }
+                let left = fraction * 100
+                let source = antigravitySourceID
+                let key = "metric|\(source.utf8.count):\(source)|\(group.name.utf8.count):\(group.name)|\(bucket.window.rawValue)|\(bucket.id)"
+                let exhaustionWindow: ExhaustionWindow? = bucket.window == .fiveHour ? .fixedDuration(5 * 3600) : nil
+                guard observe(key: key, at: at, start: nil, end: end, remaining: left,
+                              kind: .reset, exhaustionWindow: exhaustionWindow, into: &markers) else { return nil }
+                return (group.name, bucket.window, left, end)
+            }
+        }
+    }
+
+    private static func observe(
+        key: String, at: Date, start: Date?, end: Date, remaining: Decimal,
+        kind: QuotaTimeEvent.Kind, exhaustionWindow: ExhaustionWindow?, into markers: inout [String: String]
+    ) -> Bool {
+        let observationKey = "quota-window-v1|" + key
+        let old = previous(key, in: markers)
+        if let old, at <= old.at { return false }
+
+        let boundaryTolerance: TimeInterval = 60
+        let same = old.map { previous in
+            guard abs(end.timeIntervalSince(previous.end)) <= boundaryTolerance else { return false }
+            guard case .reportedStart? = exhaustionWindow else { return true }
+            guard let start, let priorStart = previous.start else { return false }
+            return abs(start.timeIntervalSince(priorStart)) <= boundaryTolerance
+        } ?? false
+
+        var resetDue = false
+        if let exhaustionWindow, let old {
+            if same {
+                resetDue = old.resetPending == true
+            } else if old.reachedLimit && old.at < old.end && at >= old.end {
+                resetDue = exhaustionWindow.isSuccessor(start: start, end: end, of: old, tolerance: boundaryTolerance)
+            }
+        }
+        let current = Sample(at: at, start: start, end: same ? (old?.end ?? end) : end,
+                             remaining: remaining, stableSince: same ? (old?.stableSince ?? at) : at,
+                             reachedLimitInWindow: exhaustionWindow == nil ? nil : (remaining == 0 || (same && old?.reachedLimit == true)),
+                             resetPending: resetDue && remaining == 0 ? true : nil)
+        if let encoded = try? JSONEncoder().encode(current) {
+            markers[observationKey] = String(decoding: encoded, as: UTF8.self)
+        }
+        if exhaustionWindow != nil { return resetDue && remaining > 0 }
+
+        guard let old, !same, remaining > 0, old.at < old.end, at >= old.end,
+              end.timeIntervalSince(old.end) > QuotaExhaustionTracker.resetCycleToleranceSeconds else { return false }
+        if kind == .refresh && remaining <= old.remaining { return false }
+        if let start, let previous = old.start {
+            return start > previous && start > old.at && start >= old.end.addingTimeInterval(-60)
+        }
+        // Refresh-only sources need actual replenishment. A previously full,
+        // moving expiry needs a stable old boundary as corroboration.
+        return kind == .refresh || old.remaining < 100 || old.at.timeIntervalSince(old.stableSince) >= 120
+    }
+
+    // A zero clears the visible row. Keep only a source-bound recovery edge,
+    // separate from exhaustion notifications and never derived from omission.
+    private static let creditKey = QuotaExhaustionEvaluator.stableMetricKey(for: .init(
+        providerID: .openAI, sourceProductID: "account", sourceBucketID: "rateLimitResetCredits",
+        sourceMetricID: "availableCount"), prefix: "entitlement")
+
+    static func observeResetCredits(_ data: ProviderQuotaData, account: String?, into markers: inout [String: String]) {
+        guard data.providerID == .openAI else { return }
+        let source = data.source
+        var parts = [source.adapterID, source.executableIdentity, source.cliVersion, source.schemaVersion,
+                     source.contractVersion, String(describing: source.transport), source.sessionScope ?? ""]
+        // Use the account generation at submission, never at deferred save.
+        // The original digest remains comparable until the first known break.
+        if let account, !account.isEmpty { parts.append(account) }
+        let key = "zero:" + Data(SHA256.hash(data: Data(parts.joined(separator: "\0").utf8))).base64EncodedString()
+        if data.observedZeroResetCredits {
+            markers[creditKey] = key
+        } else if markers[creditKey] != key {
+            markers[creditKey] = nil
+        }
+    }
+
     static func bindScope(_ data: ProviderQuotaData, into markers: inout [String: String]) {
+        if data.providerID == .openAI || data.providerID == .miniMax {
+            let key = "quota-active-scope|" + data.providerID.rawValue
+            let scope = WakeupReading(data, for: data.providerID == .openAI ? .openAICodex : .miniMaxGeneral).scope
+            guard (markers[key] ?? "") != scope else { return }
+            clear(data.providerID, in: &markers)
+            markers[key] = scope
+            return
+        }
         guard data.providerID == .grokBot, let scope = data.source.sessionScope else { return }
         let scopeKey = "quota-active-scope|grok"
         guard markers[scopeKey] != scope else { return }
@@ -117,13 +210,16 @@ enum QuotaWindowObservation {
     }
 
     static func clear(_ provider: ProviderID, in markers: inout [String: String]) {
-        let id = provider.rawValue
+        clear(sourceID: provider.rawValue, in: &markers)
+        if provider == .grokBot { markers["quota-active-scope|grok"] = nil }
+    }
+
+    static func clear(sourceID id: String, in markers: inout [String: String]) {
         let part = "\(id.utf8.count):\(id)|"
         let prefixes = ["metric|", "balance|", "entitlement|", "quota-window-v1|metric|", "openai-weekly-reset-observation|metric|"]
         for key in Array(markers.keys) where prefixes.contains(where: { key.hasPrefix($0 + part) }) {
             markers.removeValue(forKey: key)
         }
         markers["quota-last-read|" + id] = nil
-        if provider == .grokBot { markers["quota-active-scope|grok"] = nil }
     }
 }

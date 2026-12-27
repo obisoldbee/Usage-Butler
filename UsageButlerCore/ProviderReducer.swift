@@ -28,6 +28,7 @@ public enum ProviderEvent: Equatable, Sendable {
     case refreshSucceeded(ProviderQuotaData)
     case refreshPatchSucceeded(ProviderQuotaPatch)
     case refreshPartiallySucceeded(ProviderQuotaPatch, ProviderFailure)
+    case readAccountMissing
     case refreshFailed(ProviderFailure)
     case authenticationObserved(AuthenticationState)
     case gateChanged(RefreshGateState)
@@ -151,6 +152,12 @@ public enum ProviderReducer {
             next.scopedFailures.clear(.identityValidation)
             next.scopedFailures.record(failure, scope: .read(scope), at: now)
             markProviderAggregateStale(state: &next, now: now)
+
+        case .readAccountMissing:
+            // Retire the comparison scope now, keeping the read in flight
+            // until its owner restores the gate or records the failure.
+            next.scopedFailures.record(.openAIAccountMissing, scope: .read(activeReadScope(in: state)), at: now)
+            markRetainedDataStale(state: &next, now: now)
 
         case let .refreshFailed(failure):
             let scope = activeReadScope(in: state)
@@ -476,7 +483,8 @@ public enum ProviderReducer {
                 : previous?.fetchedAt ?? patch.fetchedAt,
             products: products,
             balances: balances,
-            resetEntitlements: resetEntitlements
+            resetEntitlements: resetEntitlements,
+            observedZeroResetCredits: patch.observedZeroResetCredits
         )
     }
 

@@ -33,6 +33,7 @@ private actor ControllerClient: BackgroundNetworkClient {
     let wrongScope: Bool
     private(set) var lastQuery: BackgroundNetworkRequest?
     private(set) var requestCount = 0
+    private(set) var enableCount = 0
     private(set) var lastRule: HistoryUploadRule?
     let stopEntered = ControllerGate(), stopRelease: ControllerGate?
     let pollEntered = ControllerGate(), pollRelease: ControllerGate?
@@ -42,6 +43,7 @@ private actor ControllerClient: BackgroundNetworkClient {
     }
     func request(_ request: BackgroundNetworkRequest) async throws -> BackgroundNetworkResponse {
         requestCount += 1
+        if request.operation == .enable { enableCount += 1 }
         if request.operation == .updateRule { lastRule = request.rule }
         if timeout { throw BackgroundNetworkWire.Failure.timeout }
         if request.operation == .query, let range = request.range {
@@ -78,6 +80,8 @@ final class BackgroundNetworkControllerTests: XCTestCase {
         let suite = "UsageButler.ControllerTest." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: NetworkPreferenceKey.collectionEnabled)
+        defaults.set(true, forKey: BackgroundNetworkController.preference)
         let model = BackgroundNetworkViewModel(), process = ProcessNetworkViewModel()
         if seedSnapshot { process.apply(controllerSnapshot()) }
         let controller = BackgroundNetworkController(model: model, process: process, defaults: defaults, service: service,
@@ -86,6 +90,104 @@ final class BackgroundNetworkControllerTests: XCTestCase {
             replyValidator: { status in guard status != nil else { throw ControllerTestError.failed } })
         return (controller, model, process)
     }
+    func testDelayedApprovalAndUpgradeDoNotCreateImplicitRegistrations() async {
+        for mode in ["noIntent", "paused", "authorized", "oldBinding", "oldBinary"] {
+            let suite = UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let client = ControllerClient(), service = FakeHistoryRegistration()
+            let saved = mode != "noIntent"
+            defaults.set(saved, forKey: BackgroundNetworkController.preference)
+            if mode == "oldBinding" { defaults.set("previous", forKey: "network.backgroundHistory.registeredCode") }
+            service.status = mode.hasPrefix("old") ? .enabled : .requiresApproval
+            for pass in 0...1 {
+                let controller = BackgroundNetworkController(model: .init(), process: .init(), defaults: defaults,
+                    service: service, client: client, databaseURL: URL(fileURLWithPath: "/nonexistent-controller-fixture/history.sqlite"),
+                    executable: URL(fileURLWithPath: "/nonexistent-controller-fixture/helper"),
+                    executableSHA256: mode == "oldBinary" ? "current" : "test", binding: "test", replyValidator: { _ in })
+                await controller.start(initiallyEnabled: pass == 0 || mode != "paused")
+                if pass == 0 && !mode.hasPrefix("old") {
+                    if mode == "paused" { await controller.setCollectionEnabled(false) }
+                    service.status = .enabled
+                }
+                await controller.fetch()
+                await controller.fetch()
+                let count = await client.enableCount
+                print("approval \(mode) pass=\(pass) enabled=\(count) registrations=\(service.registerCalls) removed=\(service.unregisterCalls)")
+                XCTAssertEqual(count, mode == "authorized" ? pass + 1 : 0)
+                XCTAssertEqual(service.registerCalls, 0)
+                XCTAssertEqual(defaults.object(forKey: BackgroundNetworkController.preference) as? Bool, saved)
+                if mode.hasPrefix("old") { XCTAssertEqual(service.unregisterCalls, 1) }
+                await controller.disconnect()
+            }
+        }
+    }
+
+    func testNoImplicitBackgroundConsentFromMasterServiceOrUpgrade() async {
+        for saved: Bool? in [nil, false, true] {
+            for registered: SMAppService.Status in [.notRegistered, .requiresApproval, .enabled] {
+                for master in [false, true] {
+                    let suite = UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
+                    defer { defaults.removePersistentDomain(forName: suite) }
+                    if let saved { defaults.set(saved, forKey: BackgroundNetworkController.preference) }
+                    let client = ControllerClient(), service = FakeHistoryRegistration(), model = BackgroundNetworkViewModel()
+                    service.status = registered
+                    let controller = BackgroundNetworkController(model: model, process: ProcessNetworkViewModel(),
+                        defaults: defaults, service: service, client: client, databaseURL: URL(fileURLWithPath: "/nonexistent-controller-fixture/history.sqlite"),
+                        executable: URL(fileURLWithPath: "/nonexistent-controller-fixture/helper"),
+                        executableSHA256: "test", binding: "test", replyValidator: { _ in })
+                    await controller.start(initiallyEnabled: master)
+                    await controller.refresh()
+                    let save = model.onRule
+                    if saved != true || !master || registered != .enabled {
+                        try? await save?(.init())
+                        let rule = await client.lastRule
+                        XCTAssertNil(rule)
+                    }
+                    await controller.disconnect()
+                    let active = await client.enableCount
+                    let stored = defaults.object(forKey: BackgroundNetworkController.preference) as? Bool
+                    print("background master=\(master) saved=\(String(describing: saved)) approved=\(registered.rawValue) registrations=\(service.registerCalls) enable=\(active) persisted=\(String(describing: stored))")
+                    XCTAssertEqual(stored, saved)
+                    XCTAssertEqual(service.registerCalls, 0)
+                    XCTAssertEqual(model.desired, saved == true)
+                    XCTAssertEqual(active, saved == true && master && registered == .enabled ? 1 : 0)
+                }
+            }
+        }
+    }
+
+    func testExplicitBackgroundIntentSurvivesRestartAndLinkedOffOn() async {
+        for collection in [false, true] {
+            for background in [false, true] {
+                let suite = UUID().uuidString
+                let defaults = UserDefaults(suiteName: suite)!
+                defer { defaults.removePersistentDomain(forName: suite) }
+                defaults.set(background, forKey: BackgroundNetworkController.preference)
+                for restarting in [false, true] {
+                    let model = BackgroundNetworkViewModel()
+                    let service = FakeHistoryRegistration()
+                    let controller = BackgroundNetworkController(model: model, process: ProcessNetworkViewModel(),
+                        defaults: UserDefaults(suiteName: suite)!, service: service, client: ControllerClient(),
+                        databaseURL: URL(fileURLWithPath: "/nonexistent-controller-fixture/history.sqlite"),
+                        executable: URL(fileURLWithPath: "/nonexistent-controller-fixture/helper"),
+                        executableSHA256: "test", binding: "test", replyValidator: { _ in })
+                    await controller.start(initiallyEnabled: collection)
+                    XCTAssertEqual(model.desired, background)
+                    print("background collection=\(collection) saved=\(background) afterToggle=\(restarting) desired=\(model.desired)")
+                    if !restarting {
+                        await controller.setCollectionEnabled(false)
+                        XCTAssertEqual(defaults.bool(forKey: BackgroundNetworkController.preference), background)
+                        await controller.setCollectionEnabled(true)
+                        XCTAssertEqual(model.desired, background)
+                        XCTAssertEqual(service.registerCalls, 0)
+                        XCTAssertEqual(model.status?.sourceState == .active, background)
+                    }
+                    await controller.disconnect()
+                }
+            }
+        }
+    }
+
     func testStopConfirmationMatrixAndPollDoesNotInferStopFromIntent() async {
         for stopFails in [false, true] {
             for unregisterFails in [false, true] {
@@ -141,6 +243,8 @@ extension BackgroundNetworkControllerTests {
     func testSettingsFieldsThroughActualSaveCallbackPreserveExactBytesInPreferencesAndRequest() async throws {
         let suite = "UsageButler.ExactRuleSave." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
+        defaults.set(true, forKey: NetworkPreferenceKey.collectionEnabled)
+        defaults.set(true, forKey: BackgroundNetworkController.preference)
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = BackgroundNetworkViewModel(), process = ProcessNetworkViewModel()
         let service = FakeHistoryRegistration(), client = ControllerClient()
@@ -203,6 +307,7 @@ extension BackgroundNetworkControllerTests {
             let suite = "UsageButler.ConstructionSuccess." + UUID().uuidString
             let defaults = UserDefaults(suiteName: suite)!
             defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(true, forKey: NetworkPreferenceKey.collectionEnabled)
             let model = BackgroundNetworkViewModel(), process = ProcessNetworkViewModel()
             let service = FakeHistoryRegistration(), client = ControllerClient()
             if approval { service.status = .requiresApproval }

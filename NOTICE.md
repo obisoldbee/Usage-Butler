@@ -6,7 +6,9 @@ OpenAI, Codex, MiniMax, Volcano Engine, Ark, Feishu, Lark, Google Antigravity, a
 
 The Antigravity card uses the unmodified [Antigravity product mark from Google](https://antigravity.google/assets/image/antigravity-logo.png).
 
-The `codex`, `mmx`, `arkcli`, and optional `lark-cli` command-line tools are not included in this repository. Users must obtain, install, authenticate, and use them separately under the terms and licenses published by their respective providers or maintainers.
+The `codex`, `mmx`, `arkcli`, `agy` (Antigravity), and optional `lark-cli` command-line tools are not included in this repository. Users must obtain, install, authenticate, and use them separately under the terms and licenses published by their respective providers or maintainers.
+
+Quota checks are read-only by default. When an automatic wake-up or a manual test calls a model, it sends the locally saved prompt to the selected model service through `codex`, `mmx`, or `agy`. The call may consume account quota. Manual tests report results locally. When configured, an automatic wake-up can send a reply excerpt and updated quota times or a failure notice to the selected Feishu chat through `lark-cli`.
 
 Third-party services may change their interfaces, availability, subscription terms, or usage policies independently of this project.
 

@@ -114,7 +114,7 @@ public actor LarkCLIQuotaAlertStatusReader {
 /// login state under the user's home directory. The success contract is
 /// exit status 0 (enforced by the process client) plus a stdout JSON
 /// envelope with `ok == true`; anything else is a typed failure.
-public actor LarkCLIQuotaAlertNotifier: QuotaAlertNotifier {
+public actor LarkCLIQuotaAlertNotifier: AddressedQuotaAlertNotifier {
     public enum Contract {
         public static let timeout: Duration = .seconds(20)
         public static let standardOutputByteLimit = 64 * 1024
@@ -180,21 +180,80 @@ public actor LarkCLIQuotaAlertNotifier: QuotaAlertNotifier {
     }
 
     public func deliver(_ payload: QuotaAlertPayload, retryAllowed: @escaping @Sendable () async -> Bool) async -> QuotaAlertAttempt {
+        await deliver(payload, destination: nil, retryAllowed: retryAllowed)
+    }
+
+    public func deliverFollowup(_ payload: QuotaAlertPayload, to destination: String,
+                                permission: WakeupCoordinator.DeliveryCheck,
+                                enabled: @escaping @Sendable () -> Bool) async -> WakeupReceipt.Delivery {
+        let attempt = await deliver(payload, destination: destination, beforeLaunch: {
+            guard enabled() else { return false }
+            return await permission()
+        }, rejected: { await permission.recordRejection() }) {
+            guard enabled() else { return false }
+            return await permission.preflight()
+        }
+        guard attempt.count > 0 else { return .unsent }
+        switch attempt.result {
+        case .success: return .accepted
+        case let .failure(error):
+            return error.diagnosticCode == Self.rejected.diagnosticCode ? .failed : .uncertain
+        }
+    }
+
+    public func deliver(_ payload: QuotaAlertPayload, destination: String?,
+                        beforeLaunch: (@Sendable () async -> Bool)? = nil,
+                        rejected: (@Sendable () async -> Void)? = nil,
+                        retryAllowed: @escaping @Sendable () async -> Bool) async -> QuotaAlertAttempt {
         guard let chatID = chatIDProvider().flatMap(LarkQuotaAlertConfiguration.validatedChatID) else {
             return .init(.failure(Self.destinationMissing), count: 0)
         }
-        let first = await transmit(payload, to: chatID)
+        guard destination == nil || destination == chatID else {
+            return .init(.failure(Self.destinationMissing), count: 0)
+        }
+        if destination != nil, !(await retryAllowed()) {
+            return .init(.failure(Self.destinationMissing), count: 0)
+        }
+        let gate = destination == nil ? nil : (beforeLaunch ?? retryAllowed)
+        let first = await attempt(payload, to: chatID, authorizedBy: gate)
         // Only an explicit negative acknowledgement permits a single retry.
         // Freeze the destination and never resend an ambiguous timeout/response.
-        if case let .failure(f) = first, f.diagnosticCode == Self.rejected.diagnosticCode,
-           await retryAllowed(), !Task.isCancelled,
-           chatIDProvider().flatMap(LarkQuotaAlertConfiguration.validatedChatID) == chatID {
-            return .init(await transmit(payload, to: chatID), count: 2)
+        if case let .failure(f) = first.result, f.diagnosticCode == Self.rejected.diagnosticCode {
+            await rejected?()
+            guard await retryAllowed(), !Task.isCancelled,
+                  chatIDProvider().flatMap(LarkQuotaAlertConfiguration.validatedChatID) == chatID else { return first }
+            let retry = await attempt(payload, to: chatID, authorizedBy: gate)
+            if retry.count > 0 { return .init(retry.result, count: first.count + retry.count) }
         }
-        return .init(first)
+        return first
     }
 
-    private func transmit(_ payload: QuotaAlertPayload, to chatID: String) async -> Result<Void, ProviderFailure> {
+    private final class Handoff: @unchecked Sendable {
+        private let lock = NSLock()
+        private var authorized = false
+        func mark() { lock.withLock { authorized = true } }
+        var count: Int { lock.withLock { authorized ? 1 : 0 } }
+    }
+
+    private func attempt(_ payload: QuotaAlertPayload, to chatID: String,
+                         authorizedBy gate: (@Sendable () async -> Bool)?) async -> QuotaAlertAttempt {
+        guard let gate else { return .init(await transmit(payload, to: chatID)) }
+        let handoff = Handoff()
+        let result = await transmit(payload, to: chatID) { [chatIDProvider] in
+            guard !Task.isCancelled, chatIDProvider().flatMap(LarkQuotaAlertConfiguration.validatedChatID) == chatID,
+                  await gate(), !Task.isCancelled,
+                  chatIDProvider().flatMap(LarkQuotaAlertConfiguration.validatedChatID) == chatID else { return false }
+            handoff.mark()
+            return true
+        }
+        if case let .failure(failure) = result, failure.diagnosticCode.hasPrefix("process.launch.") {
+            return .init(result, count: 0)
+        }
+        return .init(result, count: handoff.count)
+    }
+
+    private func transmit(_ payload: QuotaAlertPayload, to chatID: String,
+                          permitted: (@Sendable () async -> Bool)? = nil) async -> Result<Void, ProviderFailure> {
         let text = ([payload.title] + payload.bodyLines)
             .joined(separator: "\n")
         let request = ChildProcessRequest(
@@ -216,7 +275,7 @@ public actor LarkCLIQuotaAlertNotifier: QuotaAlertNotifier {
             )
         )
 
-        switch await processClient.run(request) {
+        switch await processClient.run(request, authorizedBy: permitted) {
         case let .failure(failure):
             return .failure(failure)
         case let .success(output):

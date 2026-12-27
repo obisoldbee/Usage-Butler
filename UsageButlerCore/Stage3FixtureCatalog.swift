@@ -50,8 +50,7 @@ public enum Stage3FixtureCatalog {
                             ),
                             Stage3QuotaMetricProjection(
                                 id: "openai-reset-credit",
-                                title: "Full reset",
-                                windowBadge: "重置权益",
+                                title: "重置权益",
                                 value: .entitlement(availableCount: 1),
                                 event: Stage3TimeEvent(kind: .entitlementExpiry, occursAt: now.addingTimeInterval(3 * 86_400), style: .absoluteDateTime)
                             )

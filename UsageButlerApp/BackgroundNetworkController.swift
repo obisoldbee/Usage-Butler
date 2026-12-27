@@ -19,7 +19,7 @@ extension SMAppService: BackgroundNetworkRegistration {}
 /// writer, migration, checkpoint, or fallback nettop process.
 @MainActor
 final class BackgroundNetworkController {
-    static let preference = "network.backgroundHistory.enabled"
+    static let preference = NetworkPreferenceKey.backgroundEnabled
     /// AppRuntime and isolated tests use this same construction/failure boundary.
     /// Construction does not register a service or start a fallback collector.
     static func constructForRuntime(model: BackgroundNetworkViewModel, process: ProcessNetworkViewModel,
@@ -73,6 +73,8 @@ final class BackgroundNetworkController {
          databaseURL: URL, executable: URL, executableSHA256: String, binding: String,
          replyValidator: (@MainActor (BackgroundNetworkStatus?) throws -> Void)? = nil) {
         self.model = model; self.process = process; self.defaults = defaults
+        model.collectionEnabled = defaults.bool(forKey: NetworkPreferenceKey.collectionEnabled)
+        model.desired = defaults.object(forKey: Self.preference) as? Bool == true
         self.service = service; self.client = client; self.executable = executable
         self.executableSHA256 = executableSHA256; self.binding = binding; self.replyValidator = replyValidator
         historyWindow = .init(model: model)
@@ -84,14 +86,14 @@ final class BackgroundNetworkController {
         model.onOpenHistory = { [weak self] in self?.historyWindow.show() }
         model.onRefreshService = { [weak self] in
             guard let self else { return }
-            if model.desired { await setEnabled(true) } else { await fetch() }
+            if model.desired && model.collectionEnabled { await setEnabled(true) } else { await fetch() }
         }
         model.onRule = { [weak self] rule in
             guard let self else { throw BackgroundNetworkWire.Failure.disconnected }
             guard rule.isValid else { throw BackgroundNetworkWire.Failure.invalidRequest }
             defaults.set(try JSONEncoder().encode(rule), forKey: "network.backgroundHistory.uploadRule")
             model.configuredRule = rule
-            guard service.status == .enabled else { return }
+            guard model.collectionEnabled, model.desired, service.status == .enabled else { return }
             var request = BackgroundNetworkRequest(.updateRule); request.rule = rule
             let token = revision
             let response = try await client.request(request)
@@ -108,8 +110,7 @@ final class BackgroundNetworkController {
         }
     }
     func start(initiallyEnabled: Bool) async {
-        let desired = defaults.object(forKey: Self.preference) == nil ? initiallyEnabled : defaults.bool(forKey: Self.preference)
-        await setEnabled(desired)
+        await setCollectionEnabled(initiallyEnabled)
         guard !disconnected else { return }
         poll = Task { [weak self] in
             while !Task.isCancelled {
@@ -118,24 +119,44 @@ final class BackgroundNetworkController {
             }
         }
     }
-    func setEnabled(_ enabled: Bool) async {
+    // The master is an execution gate. Only the independent user action can
+    // change the saved choice or request a new service registration.
+    func setCollectionEnabled(_ enabled: Bool) async {
         guard !disconnected else { return }
+        model.collectionEnabled = enabled
+        await applyIntent(explicit: false)
+    }
+
+    func setEnabled(_ enabled: Bool) async {
+        guard !disconnected, !enabled || model.collectionEnabled else { return }
+        defaults.set(enabled, forKey: Self.preference)
+        model.desired = enabled
+        await applyIntent(explicit: true)
+    }
+
+    private func applyIntent(explicit: Bool) async {
+        let enabled = model.desired && model.collectionEnabled
         revision &+= 1; let token = revision
         stopConfirmed = false
         process.setObservationState(enabled ? .connecting : .unavailable)
-        defaults.set(enabled, forKey: Self.preference); model.desired = enabled; model.changing = true
+        model.changing = true
         let previous = change
         let next = Task { [weak self] in
             await previous?.value
             guard let self, token == revision, !disconnected else { return }
-            await reconcile(enabled, token: token)
+            await reconcile(enabled, token: token, explicit: explicit)
         }
         change = next; await next.value
     }
-    private func reconcile(_ enabled: Bool, token: UInt64) async {
+    private func reconcile(_ enabled: Bool, token: UInt64, explicit: Bool) async {
         do {
             model.serviceIssue = nil
             if enabled {
+                guard explicit || service.status == .enabled else {
+                    readRegistration()
+                    model.changing = false
+                    return
+                }
                 if service.status == .enabled || service.status == .notFound,
                    let oldBinding = defaults.string(forKey: "network.backgroundHistory.registeredCode"), oldBinding != binding {
                     // An ad-hoc old helper correctly rejects the new App cdhash.
@@ -145,6 +166,7 @@ final class BackgroundNetworkController {
                     guard token == revision, !disconnected else { return }
                 }
                 if service.status == .notRegistered || service.status == .notFound {
+                    guard explicit else { readRegistration(); model.changing = false; return }
                     try service.register()
                 }
                 guard token == revision, !disconnected else { return }
@@ -158,9 +180,13 @@ final class BackgroundNetworkController {
                     _ = try await client.request(.init(.stop))
                     try await service.unregister(); await client.disconnect()
                     guard token == revision, !disconnected else { return }
+                    guard explicit else { readRegistration(); model.changing = false; return }
                     try service.register()
                 }
-                guard token == revision, !disconnected else { return }
+                guard token == revision, !disconnected, service.status == .enabled else {
+                    if token == revision, !disconnected { readRegistration(); model.changing = false }
+                    return
+                }
                 let response = try await client.request(.init(.enable))
                 guard token == revision, !disconnected else { return }
                 try validate(response.status)
@@ -175,7 +201,14 @@ final class BackgroundNetworkController {
                     guard token == revision, !disconnected else { return }; model.status = configured.status
                 }
             } else {
-                if service.status == .notRegistered { stopConfirmed = true }
+                if !explicit && service.status != .enabled {
+                    // Neither missing consent nor a master switch starts a dormant helper.
+                    stopConfirmed = service.status == .notRegistered
+                } else if !explicit && !model.desired {
+                    try await service.unregister()
+                    guard token == revision, !disconnected else { return }
+                    stopConfirmed = true
+                } else if service.status == .notRegistered { stopConfirmed = true }
                 else {
                     do {
                         let response = try await client.request(.init(.stop))
@@ -187,9 +220,13 @@ final class BackgroundNetworkController {
                         guard token == revision, !disconnected else { return }
                         model.serviceIssue = "history.graceful-stop-unconfirmed"
                     }
-                    try await service.unregister()
-                    guard token == revision, !disconnected else { return }
-                    stopConfirmed = true
+                    // A confirmed master pause leaves the existing approval
+                    // intact. An explicit independent stop still unregisters.
+                    if explicit || !stopConfirmed {
+                        try await service.unregister()
+                        guard token == revision, !disconnected else { return }
+                        stopConfirmed = true
+                    }
                 }
                 await client.disconnect()
                 guard token == revision, !disconnected else { return }
@@ -211,7 +248,7 @@ final class BackgroundNetworkController {
         case .notFound: "notFound"
         @unknown default: "unknown"
         }
-        if model.desired {
+        if model.desired && model.collectionEnabled {
             switch service.status {
             case .requiresApproval: process.setObservationState(.requiresApproval)
             case .notFound: process.setObservationState(.notFound)
@@ -231,8 +268,14 @@ final class BackgroundNetworkController {
     }
     func fetch() async {
         guard !disconnected, !model.changing else { return }
+        if service.status == .enabled && model.registration == "requiresApproval" {
+            // Approval may arrive after a pause or an upgrade. Apply the
+            // current gates once, including the binding and executable checks.
+            await applyIntent(explicit: false)
+            return
+        }
         let token = revision; readRegistration()
-        if !model.desired, stopConfirmed { process.markBackgroundUnavailable(stopped: true); return }
+        guard model.desired && model.collectionEnabled else { process.markBackgroundUnavailable(stopped: stopConfirmed); return }
         guard service.status == .enabled else {
             if !model.desired { process.markBackgroundUnavailable(stopped: false) }
             return
@@ -253,7 +296,7 @@ final class BackgroundNetworkController {
         visible = policy.minimumInterval <= .seconds(1); process.setLongHistoryVisible(visible)
     }
     func refresh() async {
-        guard service.status == .enabled else { return }
+        guard !disconnected, !model.changing, model.desired, model.collectionEnabled, service.status == .enabled else { return }
         _ = try? await client.request(.init(.refresh)); await fetch()
     }
     func disconnect() async {
@@ -267,7 +310,7 @@ final class BackgroundNetworkController {
     private func query(_ query: HistoryQueryRequest) async throws -> HistoryQueryResult {
         guard query.isValid else { throw BackgroundNetworkWire.Failure.invalidRequest }
         let history: HistoryQueryResult
-        if service.status != .enabled {
+        if !model.collectionEnabled || !model.desired || service.status != .enabled {
             history = try await offlineQuery.query(query)
         } else {
             var request = BackgroundNetworkRequest(.query); request.range = query.scope.range

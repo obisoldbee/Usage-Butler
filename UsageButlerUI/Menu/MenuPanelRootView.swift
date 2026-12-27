@@ -44,6 +44,7 @@ public struct MenuPanelRootView: View {
                         QuotaOverviewView(
                             providers: model.snapshot.providers,
                             antigravityRefresh: model.isFixtureMode ? nil : antigravityRefresh,
+                            isPanelVisible: model.isPanelVisible,
                             onLoginProvider: { providerID, request in
                                 await model.loginProvider(
                                     providerID,

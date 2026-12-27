@@ -2,6 +2,7 @@ import AppKit
 import CoreFoundation
 import Darwin
 import Foundation
+import UsageButlerCore
 import UsageButlerDomain
 import UsageButlerInfrastructure
 
@@ -43,7 +44,9 @@ enum NetworkAgentMain {
             source.setEventHandler { Task { await engine?.shutdown(disable: false); finish() } }
             source.resume()
         }
-        server.start(); Task { await engine?.start() }
+        let preferences = bundle.bundleIdentifier.flatMap { UserDefaults(suiteName: $0) }
+        let authorized = NetworkPreferenceKey.allowsBackgroundCollection(preferences)
+        server.start(); Task { await engine?.start(resumeAuthorized: authorized) }
         // NSApplication would register this embedded tool with the containing
         // app's LaunchServices identity, preventing ordinary open from starting
         // the GUI after it quits. A main-thread CFRunLoop services the XPC,

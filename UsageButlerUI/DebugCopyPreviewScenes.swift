@@ -49,7 +49,7 @@ import UsageButlerDomain
         }
         let countOnly = Stage3ProviderProjection(id: .openAI, rowState: .connected,
             products: [.init(id: "count-only", metrics: [.init(id: "reset-count-only", title: "重置权益",
-                windowBadge: "重置权益", value: .entitlement(availableCount: 2))])], capturedAt: now, origin: .runtime)
+                value: .entitlement(availableCount: 2))])], capturedAt: now, origin: .runtime)
         let process = ProcessNetworkViewModel(applicationNotes: notes)
         let monotonic = MonotonicInstant(nanoseconds: DispatchTime.now().uptimeNanoseconds)
         let identity = ProcessNetworkApplicationIdentity(key: "copy-preview-cli", name: "ChatGPT",

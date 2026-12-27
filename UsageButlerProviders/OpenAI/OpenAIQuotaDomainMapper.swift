@@ -180,7 +180,8 @@ enum OpenAIQuotaDomainMapper {
                 fetchedAt: fetchedAt,
                 products: products,
                 balances: balances,
-                resetEntitlements: resetMapping.summaries
+                resetEntitlements: resetMapping.summaries,
+                observedZeroResetCredits: resetMapping.isAuthoritative && rateLimits.resetCredits?.availableCount == 0
             ),
             presentationRules: presentationRules,
             resetEntitlementPresentation: resetMapping.presentation,

@@ -6,8 +6,16 @@ public struct QuotaOverviewView: View {
     let providers: [Stage3ProviderProjection]
     @AppStorage(QuotaDisplayMode.preferenceKey)
     private var storedDisplayMode = QuotaDisplayMode.source.rawValue
+    @AppStorage(ResetTimeDisplayMode.preferenceKey)
+    private var storedResetTimeDisplayMode = ResetTimeDisplayMode.officialDefault.rawValue
+    @AppStorage(RemainingTimeUnitStyle.preferenceKey)
+    private var storedRemainingTimeUnitStyle = RemainingTimeUnitStyle.chinese.rawValue
     @AppStorage(AntigravityQuotaRefresh.enabledKey) private var antigravityEnabled = false
     private let antigravityRefresh: AntigravityQuotaRefresh?
+    private let isPanelVisible: Bool
+    private let referenceNow: Date?
+    private let timeZone: TimeZone
+    private let expandedMetricIDs: Set<String>
     let onLoginProvider: (
         ProviderID,
         ProviderLoginRequest
@@ -16,6 +24,10 @@ public struct QuotaOverviewView: View {
     public init(
         providers: [Stage3ProviderProjection],
         antigravityRefresh: AntigravityQuotaRefresh? = nil,
+        isPanelVisible: Bool = true,
+        referenceNow: Date? = nil,
+        timeZone: TimeZone = .current,
+        expandedMetricIDs: Set<String> = [],
         onLoginProvider: @escaping (
             ProviderID,
             ProviderLoginRequest
@@ -23,10 +35,33 @@ public struct QuotaOverviewView: View {
     ) {
         self.providers = providers
         self.antigravityRefresh = antigravityRefresh
+        self.isPanelVisible = isPanelVisible
+        self.referenceNow = referenceNow
+        self.timeZone = timeZone
+        self.expandedMetricIDs = expandedMetricIDs
         self.onLoginProvider = onLoginProvider
     }
 
+    private var resetTimeDisplayMode: ResetTimeDisplayMode {
+        .validated(storedValue: storedResetTimeDisplayMode)
+    }
+
+    private var remainingTimeUnitStyle: RemainingTimeUnitStyle {
+        .validated(storedValue: storedRemainingTimeUnitStyle)
+    }
+
+    private var shouldTickProviderCountdowns: Bool {
+        guard referenceNow == nil, isPanelVisible else { return false }
+        return QuotaResetTimeFormatter.usesLiveCountdown(
+            providers: providers,
+            displayMode: resetTimeDisplayMode
+        )
+    }
+
     public var body: some View {
+        let displayMode = QuotaDisplayMode.validated(storedValue: storedDisplayMode)
+        let resetMode = resetTimeDisplayMode
+        let unitStyle = remainingTimeUnitStyle
         LazyVStack(spacing: 12) {
             if providers.isEmpty && (!antigravityEnabled || antigravityRefresh == nil) {
                 VStack(spacing: 10) {
@@ -40,18 +75,21 @@ public struct QuotaOverviewView: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 300)
             } else {
-                ForEach(providers) { provider in
-                    ProviderQuotaCard(
-                        provider: provider,
-                        displayMode: .validated(storedValue: storedDisplayMode),
-                        onLogin: { request in
-                            await onLoginProvider(provider.id, request)
-                        }
+                if !providers.isEmpty {
+                    providersSection(
+                        displayMode: displayMode,
+                        resetMode: resetMode,
+                        unitStyle: unitStyle
                     )
                 }
                 if antigravityEnabled, let antigravityRefresh {
                     AntigravityQuotaCard(
-                        displayMode: .validated(storedValue: storedDisplayMode),
+                        displayMode: displayMode,
+                        resetTimeDisplayMode: resetMode,
+                        remainingTimeUnitStyle: unitStyle,
+                        isPanelVisible: isPanelVisible,
+                        referenceNow: referenceNow,
+                        timeZone: timeZone,
                         source: antigravityRefresh
                     )
                 }
@@ -59,11 +97,58 @@ public struct QuotaOverviewView: View {
         }
         .frame(maxWidth: .infinity)
     }
+
+    @ViewBuilder
+    private func providersSection(
+        displayMode: QuotaDisplayMode,
+        resetMode: ResetTimeDisplayMode,
+        unitStyle: RemainingTimeUnitStyle
+    ) -> some View {
+        // Keep the same subtree when switching between a clock and a static date.
+        TimelineView(.animation(minimumInterval: QuotaResetTimeFormatter.countdownTickInterval,
+                                paused: !shouldTickProviderCountdowns)) { context in
+            providerCards(
+                now: referenceNow ?? context.date,
+                displayMode: displayMode,
+                resetMode: resetMode,
+                unitStyle: unitStyle
+            )
+        }
+    }
+
+    private func providerCards(
+        now: Date,
+        displayMode: QuotaDisplayMode,
+        resetMode: ResetTimeDisplayMode,
+        unitStyle: RemainingTimeUnitStyle
+    ) -> some View {
+        VStack(spacing: 12) {
+            ForEach(providers) { provider in
+                ProviderQuotaCard(
+                    provider: provider,
+                    displayMode: displayMode,
+                    resetTimeDisplayMode: resetMode,
+                    remainingTimeUnitStyle: unitStyle,
+                    now: now,
+                    timeZone: timeZone,
+                    expandedMetricIDs: expandedMetricIDs,
+                    onLogin: { request in
+                        await onLoginProvider(provider.id, request)
+                    }
+                )
+            }
+        }
+    }
 }
 
 private struct ProviderQuotaCard: View {
     let provider: Stage3ProviderProjection
     let displayMode: QuotaDisplayMode
+    let resetTimeDisplayMode: ResetTimeDisplayMode
+    let remainingTimeUnitStyle: RemainingTimeUnitStyle
+    let now: Date
+    let timeZone: TimeZone
+    let expandedMetricIDs: Set<String>
     let onLogin: (ProviderLoginRequest) async -> ProviderLoginFeedback
 
     @State private var isLoginInFlight = false
@@ -76,10 +161,20 @@ private struct ProviderQuotaCard: View {
     init(
         provider: Stage3ProviderProjection,
         displayMode: QuotaDisplayMode,
+        resetTimeDisplayMode: ResetTimeDisplayMode,
+        remainingTimeUnitStyle: RemainingTimeUnitStyle,
+        now: Date,
+        timeZone: TimeZone = .current,
+        expandedMetricIDs: Set<String> = [],
         onLogin: @escaping (ProviderLoginRequest) async -> ProviderLoginFeedback
     ) {
         self.provider = provider
         self.displayMode = displayMode
+        self.resetTimeDisplayMode = resetTimeDisplayMode
+        self.remainingTimeUnitStyle = remainingTimeUnitStyle
+        self.now = now
+        self.timeZone = timeZone
+        self.expandedMetricIDs = expandedMetricIDs
         self.onLogin = onLogin
         self._refreshOverrideSeconds = AppStorage(
             wrappedValue: -1,
@@ -231,7 +326,11 @@ private struct ProviderQuotaCard: View {
                     ProductQuotaSection(
                         product: product,
                         displayMode: displayMode,
-                        accent: accent,
+                        resetTimeDisplayMode: resetTimeDisplayMode,
+                        remainingTimeUnitStyle: remainingTimeUnitStyle,
+                        now: now,
+                        timeZone: timeZone,
+                        expandedMetricIDs: expandedMetricIDs,
                         commonStaleTime: ProviderQuotaStatusPlacement.commonStaleTime(for: provider),
                         refreshIntervalSeconds: effectiveRefreshIntervalSeconds
                     )
@@ -602,7 +701,11 @@ private struct ProviderQuotaStateRow: View {
 private struct ProductQuotaSection: View {
     let product: Stage3QuotaProductProjection
     let displayMode: QuotaDisplayMode
-    let accent: Color
+    let resetTimeDisplayMode: ResetTimeDisplayMode
+    let remainingTimeUnitStyle: RemainingTimeUnitStyle
+    let now: Date
+    let timeZone: TimeZone
+    let expandedMetricIDs: Set<String>
     let commonStaleTime: Date?
     let refreshIntervalSeconds: Int
 
@@ -640,9 +743,13 @@ private struct ProductQuotaSection: View {
                     QuotaMetricRow(
                         metric: metric,
                         displayMode: displayMode,
-                        accent: accent,
+                        resetTimeDisplayMode: resetTimeDisplayMode,
+                        remainingTimeUnitStyle: remainingTimeUnitStyle,
+                        now: now,
+                        timeZone: timeZone,
                         commonStaleTime: commonStaleTime,
-                        refreshIntervalSeconds: refreshIntervalSeconds
+                        refreshIntervalSeconds: refreshIntervalSeconds,
+                        initiallyExpanded: expandedMetricIDs.contains(metric.id)
                     )
                 }
             }
@@ -653,18 +760,63 @@ private struct ProductQuotaSection: View {
 
 enum QuotaMetricLayout {
     static let titleWidth: CGFloat = 116
+    static let eventWidth: CGFloat = 96
     static let columnSpacing: CGFloat = 10
     static let horizontalPadding: CGFloat = 14
 }
 
-private struct QuotaMetricRow: View {
+struct QuotaMetricRow: View {
+    enum Layout {
+        case standard
+        case groupedWindow(expired: Bool)
+    }
+
     let metric: Stage3QuotaMetricProjection
     let displayMode: QuotaDisplayMode
-    let accent: Color
+    let resetTimeDisplayMode: ResetTimeDisplayMode
+    let remainingTimeUnitStyle: RemainingTimeUnitStyle
+    let now: Date
+    let timeZone: TimeZone
     let commonStaleTime: Date?
     let refreshIntervalSeconds: Int
+    let layout: Layout
+
+    init(
+        metric: Stage3QuotaMetricProjection,
+        displayMode: QuotaDisplayMode,
+        resetTimeDisplayMode: ResetTimeDisplayMode = .officialDefault,
+        remainingTimeUnitStyle: RemainingTimeUnitStyle = .chinese,
+        now: Date = .now,
+        timeZone: TimeZone = .current,
+        commonStaleTime: Date?,
+        refreshIntervalSeconds: Int,
+        layout: Layout = .standard,
+        initiallyExpanded: Bool = false
+    ) {
+        self.metric = metric
+        self.displayMode = displayMode
+        self.resetTimeDisplayMode = resetTimeDisplayMode
+        self.remainingTimeUnitStyle = remainingTimeUnitStyle
+        self.now = now
+        self.timeZone = timeZone
+        self.commonStaleTime = commonStaleTime
+        self.refreshIntervalSeconds = refreshIntervalSeconds
+        self.layout = layout
+        self._isExpanded = State(initialValue: initiallyExpanded)
+    }
+
+    private var rowInsets: EdgeInsets {
+        switch layout {
+        case .standard:
+            EdgeInsets(top: 10, leading: QuotaMetricLayout.horizontalPadding,
+                       bottom: 10, trailing: QuotaMetricLayout.horizontalPadding)
+        case .groupedWindow:
+            EdgeInsets()
+        }
+    }
 
     @State private var isExpanded = false
+    @State private var showingMissingExpiry = false
 
     private var expandableItems: [Stage3ResetEntitlementItem] {
         metric.resetEntitlements ?? []
@@ -675,7 +827,32 @@ private struct QuotaMetricRow: View {
     }
 
     var body: some View {
-        if !presentation.hasDetails {
+        if case let .entitlement(count) = metric.value, count > 0, !presentation.hasDetails, metric.event == nil {
+            let explanation = String(localized: "本次未取得到期时间")
+            let expiry = QuotaResetTimeFormatter.unknownEntitlementExpiryPresentation
+            Button {
+                showingMissingExpiry.toggle()
+            } label: {
+                VStack(alignment: .leading, spacing: 0) {
+                    rowContent(showChevron: false)
+                        .help("\(expiry.accessibilityLabel)。\(explanation)")
+                    if showingMissingExpiry {
+                        Text(explanation)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, QuotaMetricLayout.horizontalPadding)
+                            .padding(.bottom, 8)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("quota.entitlement.\(metric.id)")
+            .accessibilityLabel("\(metric.title)，\(presentation.valueText)")
+            .accessibilityValue(expiry.accessibilityLabel)
+            .accessibilityHint(explanation)
+        } else if !presentation.hasDetails {
             rowContent(showChevron: false)
         } else {
             Button {
@@ -748,11 +925,10 @@ private struct QuotaMetricRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            QuotaEventLabel(text: eventText)
+            QuotaEventLabel(presentation: eventPresentation)
         }
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, QuotaMetricLayout.horizontalPadding)
-        .padding(.vertical, 10)
+        .padding(rowInsets)
         .accessibilityElement(children: .combine)
     }
 
@@ -788,11 +964,13 @@ private struct QuotaMetricRow: View {
                             .lineLimit(1)
                         Spacer(minLength: 0)
                         QuotaEventLabel(
-                            text: item.expiresAt.map {
-                                QuotaEventLabel.text(for: .init(
-                                    kind: .entitlementExpiry, occursAt: $0, style: .absoluteDateTime
-                                ))
-                            } ?? String(localized: "到期时间未知")
+                            presentation: QuotaResetTimeFormatter.entitlementDetailPresentation(
+                                expiresAt: item.expiresAt,
+                                displayMode: resetTimeDisplayMode,
+                                unitStyle: remainingTimeUnitStyle,
+                                relativeTo: now,
+                                timeZone: timeZone
+                            )
                         )
                     }
                     .padding(.horizontal, 12)
@@ -834,10 +1012,11 @@ private struct QuotaMetricRow: View {
     }
 
     private var barTint: Color {
-        switch QuotaAvailabilityBand.band(
+        if case .groupedWindow(expired: true) = layout { return .secondary }
+        return switch QuotaAvailabilityBand.band(
             value: metric.value,
             asOf: metric.dataState?.asOf,
-            now: Date(),
+            now: now,
             refreshIntervalSeconds: refreshIntervalSeconds
         ) {
         case .low: .red
@@ -847,9 +1026,26 @@ private struct QuotaMetricRow: View {
         }
     }
 
-    private var eventText: String {
-        guard let event = metric.event else { return isEntitlement ? "到期时间未知" : "—" }
-        return QuotaEventLabel.text(for: event)
+    private var eventPresentation: QuotaEventPresentation {
+        let isGroupedWindow: Bool
+        let expired: Bool
+        switch layout {
+        case .standard:
+            isGroupedWindow = false
+            expired = false
+        case let .groupedWindow(isExpired):
+            isGroupedWindow = true
+            expired = isExpired
+        }
+        return QuotaResetTimeFormatter.rowPresentation(
+            metric: metric,
+            isGroupedWindow: isGroupedWindow,
+            expired: expired,
+            displayMode: resetTimeDisplayMode,
+            unitStyle: remainingTimeUnitStyle,
+            relativeTo: now,
+            timeZone: timeZone
+        )
     }
 
     private var isEntitlement: Bool {
@@ -859,51 +1055,43 @@ private struct QuotaMetricRow: View {
 }
 
 struct QuotaEventLabel: View {
-    let text: String
+    let presentation: QuotaEventPresentation
 
     var body: some View {
-        Text(text)
+        labelText
             .font(.caption)
+            .monospacedDigit()
             .foregroundStyle(.secondary)
             .lineLimit(1)
-            .frame(width: 96, alignment: .trailing)
+            .minimumScaleFactor(0.85)
+            .frame(width: QuotaMetricLayout.eventWidth, alignment: .trailing)
+            .accessibilityLabel(presentation.accessibilityLabel)
     }
 
-    static func text(for event: Stage3TimeEvent, relativeTo now: Date = .now) -> String {
-        let suffix: String
-        switch event.kind {
-        case .reset: suffix = String(localized: "重置")
-        case .refresh: suffix = String(localized: "刷新")
-        case .entitlementExpiry: suffix = String(localized: "到期")
-        }
-
-        switch event.style {
-        case .absoluteDateTime:
-            return "\(absoluteDateTimeText(event.occursAt)) \(suffix)"
-        case .relativeCountdown:
-            let seconds = max(Int(event.occursAt.timeIntervalSince(now)), 0)
-            let days = seconds / 86_400
-            let hours = (seconds % 86_400) / 3_600
-            let minutes = (seconds % 3_600) / 60
-            if days > 0 {
-                return String(localized: "\(days)天\(hours)小时后\(suffix)")
-            }
-            if hours > 0 {
-                return String(localized: "\(hours)小时\(minutes)分后\(suffix)")
-            }
-            return String(localized: "\(minutes)分钟后\(suffix)")
+    @ViewBuilder
+    private var labelText: some View {
+        if let helpText = presentation.helpText, !helpText.isEmpty {
+            Text(presentation.text)
+                .help(helpText)
+        } else {
+            Text(presentation.text)
         }
     }
 
-    private static func absoluteDateTimeText(_ date: Date) -> String {
-        date.formatted(
-            .dateTime
-                .locale(Locale(identifier: "zh_CN"))
-                .month(.defaultDigits)
-                .day(.defaultDigits)
-                .hour(.twoDigits(amPM: .omitted))
-                .minute(.twoDigits)
-        )
+    static func text(
+        for event: Stage3TimeEvent,
+        displayMode: ResetTimeDisplayMode = .officialDefault,
+        unitStyle: RemainingTimeUnitStyle = .chinese,
+        relativeTo now: Date = .now,
+        timeZone: TimeZone = .current
+    ) -> String {
+        QuotaResetTimeFormatter.presentation(
+            for: event,
+            displayMode: displayMode,
+            unitStyle: unitStyle,
+            relativeTo: now,
+            timeZone: timeZone
+        ).text
     }
 }
 

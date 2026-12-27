@@ -3,18 +3,34 @@ import UsageButlerCore
 
 struct AntigravityQuotaCard: View {
     let displayMode: QuotaDisplayMode
+    var resetTimeDisplayMode: ResetTimeDisplayMode = .officialDefault
+    var remainingTimeUnitStyle: RemainingTimeUnitStyle = .chinese
+    var isPanelVisible: Bool = true
+    var referenceNow: Date? = nil
+    var timeZone: TimeZone = .current
     @ObservedObject var source: AntigravityQuotaRefresh
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
+        if let referenceNow {
+            card(at: referenceNow)
+        } else if isPanelVisible {
+            TimelineView(.periodic(from: .now, by: ProviderFreshnessSLA.tickInterval)) { context in
+                card(at: context.date)
+            }
+        } else {
+            card(at: .now)
+        }
+    }
+
+    private func card(at now: Date) -> some View {
+        let state = source.dataState(at: now)
+        return VStack(alignment: .leading, spacing: 0) {
+            header(state: state)
 
             Divider().padding(.horizontal, 14)
 
             if let snapshot = source.snapshot {
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    quotaGroups(snapshot, now: context.date)
-                }
+                quotaGroups(snapshot, state: state, now: now)
             } else if !source.isRefreshing && source.feedback == nil {
                 Text("暂无额度读数")
                     .font(.caption)
@@ -23,7 +39,7 @@ struct AntigravityQuotaCard: View {
                     .padding(.vertical, 12)
             }
 
-            if let feedback = source.feedback {
+            if !source.isRefreshing, let feedback = source.feedback {
                 Text(feedback)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -44,7 +60,7 @@ struct AntigravityQuotaCard: View {
         .accessibilityIdentifier("antigravity.quotaCard")
     }
 
-    private var header: some View {
+    private func header(state: Stage3ProviderDataState) -> some View {
         HStack(spacing: 10) {
             Image("ProviderAntigravityLogo")
                 .resizable()
@@ -54,11 +70,7 @@ struct AntigravityQuotaCard: View {
 
             Text("Antigravity").font(.headline)
             if let snapshot = source.snapshot,
-               let updateLabel = QuotaUpdatePresentation.headerLabel(
-                   dataState: source.feedback == nil
-                       ? .fresh(asOf: snapshot.importedAt)
-                       : .stale(asOf: snapshot.importedAt)
-               ) {
+               let updateLabel = QuotaUpdatePresentation.headerLabel(dataState: state) {
                 Text(updateLabel)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -79,14 +91,16 @@ struct AntigravityQuotaCard: View {
         .padding(.vertical, 12)
     }
 
-    private func quotaGroups(_ snapshot: AntigravityQuotaSnapshot, now: Date) -> some View {
+    private func quotaGroups(
+        _ snapshot: AntigravityQuotaSnapshot, state: Stage3ProviderDataState, now: Date
+    ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             ForEach(snapshot.groups) { group in
                 VStack(alignment: .leading, spacing: 7) {
                     Text(groupTitle(group.name))
                         .font(.subheadline.weight(.medium))
                     ForEach(group.buckets) { bucket in
-                        quotaRow(bucket, importedAt: snapshot.importedAt, now: now)
+                        quotaRow(bucket, importedAt: snapshot.importedAt, state: state, now: now)
                     }
                 }
             }
@@ -98,40 +112,34 @@ struct AntigravityQuotaCard: View {
     private func quotaRow(
         _ bucket: AntigravityQuotaSnapshot.Bucket,
         importedAt: Date,
+        state: Stage3ProviderDataState,
         now: Date
     ) -> some View {
         let title = bucket.window == .fiveHour ? String(localized: "五小时") : String(localized: "每周")
         let value: Stage3QuotaValue = bucket.remainingFraction.map {
             .percent(value: $0 * 100, direction: .remaining)
         } ?? .unavailable
-        let presentation = QuotaMetricPresentation(
-            metric: .init(id: bucket.id, title: title, value: value),
-            mode: displayMode
-        )
         // A saved reading can outlive an entire window even if the source
         // omitted the exact reset time. Its import date is never a reset date.
         let maxAge: TimeInterval = bucket.window == .fiveHour ? 5 * 3600 : 7 * 24 * 3600
         let expired = bucket.resetAt.map { $0 <= now } == true || now.timeIntervalSince(importedAt) >= maxAge
-        let valueText = bucket.remainingFraction == nil ? String(localized: "暂无读数") : presentation.valueText
-
-        return HStack(spacing: QuotaMetricLayout.columnSpacing) {
-            Text(title)
-                .font(.subheadline.weight(.medium))
-                .frame(width: QuotaMetricLayout.titleWidth, alignment: .leading)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(valueText)
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(expired ? .secondary : .primary)
-                if let progress = presentation.progressFraction {
-                    ProgressView(value: progress)
-                        .progressViewStyle(QuotaProgressStyle(color: barColor(for: value, expired: expired)))
-                        .accessibilityHidden(true)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            QuotaEventLabel(text: eventText(resetAt: bucket.resetAt, expired: expired))
-        }
-        .accessibilityElement(children: .combine)
+        let fresh = state == .fresh(asOf: importedAt) && !expired
+        return QuotaMetricRow(
+            metric: .init(
+                id: bucket.id, title: title, value: value,
+                event: bucket.resetAt.map { .init(kind: .reset, occursAt: $0, style: .absoluteDateTime) },
+                dataState: fresh ? .fresh(asOf: importedAt) : .stale(asOf: importedAt),
+                displayValueText: bucket.remainingFraction == nil ? String(localized: "暂无读数") : nil
+            ),
+            displayMode: displayMode,
+            resetTimeDisplayMode: resetTimeDisplayMode,
+            remainingTimeUnitStyle: remainingTimeUnitStyle,
+            now: now,
+            timeZone: timeZone,
+            commonStaleTime: importedAt,
+            refreshIntervalSeconds: source.frequency.rawValue,
+            layout: .groupedWindow(expired: expired)
+        )
     }
 
     private func groupTitle(_ name: String) -> String {
@@ -139,22 +147,6 @@ struct AntigravityQuotaCard: View {
         case "Gemini Models": String(localized: "Gemini 模型")
         case "Claude and GPT models": String(localized: "Claude 和 GPT 模型")
         default: name
-        }
-    }
-
-    private func eventText(resetAt: Date?, expired: Bool) -> String {
-        if expired { return String(localized: "数据已过期") }
-        guard let resetAt else { return String(localized: "重置时间未知") }
-        return QuotaEventLabel.text(for: .init(kind: .reset, occursAt: resetAt, style: .absoluteDateTime))
-    }
-
-    private func barColor(for value: Stage3QuotaValue, expired: Bool) -> Color {
-        guard !expired else { return .secondary }
-        return switch QuotaAvailabilityBand.band(value: value, asOf: nil, now: .now, refreshIntervalSeconds: 0) {
-        case .low: .red
-        case .medium: .yellow
-        case .high: .green
-        case .lost, .none: .secondary
         }
     }
 }

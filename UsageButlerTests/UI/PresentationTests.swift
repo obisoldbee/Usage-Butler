@@ -19,10 +19,10 @@ final class PresentationTests: XCTestCase {
 
         XCTAssertEqual(QuotaEventLabel.text(for: .init(
             kind: .reset, occursAt: evening, style: .absoluteDateTime
-        )), "12/1 20:18 重置")
+        )), "12/1 20:18")
         XCTAssertEqual(QuotaEventLabel.text(for: .init(
             kind: .entitlementExpiry, occursAt: overnight, style: .absoluteDateTime
-        )), "11/26 01:32 到期")
+        )), "11/26 01:32")
     }
 
     func testQuotaEventLabelKeepsSourceCountdown() {
@@ -31,7 +31,7 @@ final class PresentationTests: XCTestCase {
             occursAt: fixedNow.addingTimeInterval(3 * 3_600 + 34 * 60),
             style: .relativeCountdown
         )
-        XCTAssertEqual(QuotaEventLabel.text(for: event, relativeTo: fixedNow), "3小时34分后刷新")
+        XCTAssertEqual(QuotaEventLabel.text(for: event, relativeTo: fixedNow), "3小时34分")
     }
 
     func testActivityMonitorFieldTitlesMatchAcceptedCopy() {

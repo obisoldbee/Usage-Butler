@@ -6,6 +6,16 @@ final class OpenAIWeeklyResetTrackerTests: XCTestCase {
     private let date = QuotaAlertFixture.date
     private let week: TimeInterval = 7 * 24 * 60 * 60
 
+    func testUnanchoredRecoveryExactThresholds() {
+        for (from, to, gap, expected) in [(93, 98, 300, false), (94, 99, 300, true), (95, 99, 300, false),
+                                         (94, 99, 301, false), (94, 99, 0, false), (99, 100, 301, true)] {
+            var markers = [String: String]()
+            _ = consume(remaining: Decimal(from), fetchedAt: date, resetAt: nil, markers: &markers)
+            let events = consume(remaining: Decimal(to), fetchedAt: date.addingTimeInterval(Double(gap)), resetAt: nil, markers: &markers)
+            XCTAssertEqual(events.count, expected ? 1 : 0, "\(from)→\(to) gap \(gap)")
+        }
+    }
+
     func testFirstFullSampleOnlyEstablishesBaseline() {
         var markers: [String: String] = [:]
 
@@ -559,6 +569,18 @@ final class OpenAIWeeklyResetTrackerTests: XCTestCase {
 
         XCTAssertTrue(resumed.isEmpty)
         XCTAssertTrue(originalBoundary.isEmpty)
+    }
+
+    func testWeakFullAnchorGapIncludesExactlyFortyFiveMinutes() {
+        for gap in [2_699.0, 2_700, 2_701] {
+            var markers = [String: String]()
+            let boundary = date.addingTimeInterval(3_600)
+            for instant in [date, date.addingTimeInterval(60), date.addingTimeInterval(120), boundary.addingTimeInterval(-gap)] {
+                _ = consume(remaining: 100, fetchedAt: instant, resetAt: boundary, markers: &markers)
+            }
+            let result = consume(remaining: 100, fetchedAt: boundary, resetAt: nil, markers: &markers)
+            XCTAssertEqual(result.count, gap > 2_700 ? 0 : 1, "\(gap)")
+        }
     }
 
     func testWeakFullAnchorDoesNotSurviveClosedAppGap() {

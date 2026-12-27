@@ -9,12 +9,24 @@ public enum ProviderControllerPhase: Equatable, Sendable, CaseIterable {
     case stopped
 }
 
+public extension ProviderFailure {
+    static let openAIAccountMissing = ProviderFailure(code: .authenticationRequired, retryClass: .backoff,
+        userMessageKey: "provider.failure.authenticationRequired",
+        diagnosticCode: "openai.read.requires_login", recovery: .retry)
+}
+
 public struct ProviderProjection: Equatable, Sendable {
     public let automaticRefresh: Bool
     public let revision: UInt64
     public let isEnabled: Bool
     public let phase: ProviderControllerPhase
     public let state: ProviderState
+
+    var openAIAccountMissing: Bool {
+        guard state.id == .openAI else { return false }
+        if case .requiresLogin = state.connection { return true }
+        return state.failure == .openAIAccountMissing
+    }
 
     public init(
         revision: UInt64,
@@ -134,8 +146,27 @@ public enum ProviderIntentRejection: Equatable, Sendable {
     case notStarted
     case disabled
     case unsupportedLogin
+    case cacheClearFailed
     case shuttingDown
     case stopped
+}
+
+public enum QuotaCacheClearStatus: String, Sendable {
+    case notAccepted = "未受理"
+    case pending = "处理中"
+    case cleared = "已清除"
+    case failed = "清除失败"
+    case unknown = "结果未知"
+
+    public init(_ outcome: ProviderIntentOutcome) {
+        switch outcome {
+        case .completed: self = .cleared
+        case .joined: self = .pending
+        case .rejected(.cacheClearFailed): self = .failed
+        case .cancelled, .shutdown: self = .unknown
+        case .deferred, .rejected: self = .notAccepted
+        }
+    }
 }
 
 public enum ProviderIntentOutcome: Equatable, Sendable, CaseIterable {

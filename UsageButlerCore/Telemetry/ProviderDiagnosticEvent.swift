@@ -53,6 +53,34 @@ public struct ProviderDiagnosticEvent: Codable, Equatable, Identifiable, Sendabl
     public let model: String?
     public let window: String?
     public let values: [String: Double]
+    public let wakeup: WakeupDiagnostic?
+
+    /// A wakeup is not a provider read failure. Keep it out of provider
+    /// recovery matching while sharing the same retention and file protections.
+    public init(wakeup: WakeupDiagnostic) {
+        self.wakeup = wakeup
+        id = wakeup.id
+        attemptID = wakeup.id
+        timestamp = wakeup.timestamp
+        provider = "wakeup"
+        stage = .execution
+        reason = .processFailure
+        failureCode = nil
+        rpc = nil
+        retryAt = nil
+        retryGate = nil
+        automaticRetry = nil
+        cliVersion = nil
+        executableSHA256 = nil
+        exitCode = nil
+        durationMilliseconds = nil
+        stdoutBytes = nil
+        stderrBytes = nil
+        fieldPath = nil
+        model = nil
+        window = nil
+        values = [:]
+    }
 
     public static let numericFields: Set<String> = [
         "start_time", "end_time", "remains_time", "current_interval_total_count",
@@ -69,6 +97,7 @@ public struct ProviderDiagnosticEvent: Codable, Equatable, Identifiable, Sendabl
                 stdoutBytes: Int? = nil, stderrBytes: Int? = nil, fieldPath: String? = nil,
                 model: String? = nil, window: String? = nil, values: [String: Double] = [:]) {
         id = UUID(); self.attemptID = attemptID; self.timestamp = timestamp
+        wakeup = nil
         provider = providerID.rawValue; self.stage = stage; self.reason = reason
         self.failureCode = failureCode?.rawValue; self.retryAt = retryAt
         self.rpc = providerID == .openAI && failureCode == .serviceUnavailable ? rpc : nil
@@ -86,7 +115,8 @@ public struct ProviderDiagnosticEvent: Codable, Equatable, Identifiable, Sendabl
 
     /// Enforce the same closed fields when reading an on-disk event.
     public var isSafe: Bool {
-        ["openAI", "miniMax", "ark"].contains(provider)
+        if let wakeup { return timestamp.timeIntervalSince1970.isFinite && self == Self(wakeup: wakeup) }
+        return ["openAI", "miniMax", "ark"].contains(provider)
             && (rpc == nil || (provider == ProviderID.openAI.rawValue && failureCode == FailureCode.serviceUnavailable.rawValue))
             && timestamp.timeIntervalSince1970.isFinite
             && (failureCode == nil || FailureCode(rawValue: failureCode!) != nil)

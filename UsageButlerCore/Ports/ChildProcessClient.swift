@@ -27,6 +27,7 @@ public struct ChildProcessRequest: Equatable, Sendable {
     public let standardInput: Data?
     public let limits: ChildProcessLimits
     public let nonZeroExitPolicy: ChildProcessNonZeroExitPolicy
+    public let isolatedWorkingDirectory: URL?
 
     public init(
         executableURL: URL,
@@ -34,7 +35,8 @@ public struct ChildProcessRequest: Equatable, Sendable {
         environment: [String: String],
         standardInput: Data?,
         limits: ChildProcessLimits,
-        nonZeroExitPolicy: ChildProcessNonZeroExitPolicy = .typedFailure
+        nonZeroExitPolicy: ChildProcessNonZeroExitPolicy = .typedFailure,
+        isolatedWorkingDirectory: URL? = nil
     ) {
         self.executableURL = executableURL
         self.arguments = arguments
@@ -42,6 +44,7 @@ public struct ChildProcessRequest: Equatable, Sendable {
         self.standardInput = standardInput
         self.limits = limits
         self.nonZeroExitPolicy = nonZeroExitPolicy
+        self.isolatedWorkingDirectory = isolatedWorkingDirectory
     }
 }
 
@@ -76,5 +79,18 @@ public struct ChildProcessOutput: Equatable, Sendable {
 
 public protocol ChildProcessClient: Actor {
     func run(_ request: ChildProcessRequest) async -> Result<ChildProcessOutput, ProviderFailure>
+    func run(_ request: ChildProcessRequest, authorizedBy check: (@Sendable () async -> Bool)?) async
+        -> Result<ChildProcessOutput, ProviderFailure>
     func shutdown() async
+}
+
+extension ChildProcessClient {
+    public func run(_ request: ChildProcessRequest, authorizedBy check: (@Sendable () async -> Bool)?) async
+        -> Result<ChildProcessOutput, ProviderFailure> {
+        if let check, !(await check()) {
+            return .failure(ProviderFailure(code: .cancelled, retryClass: .never,
+                userMessageKey: "provider.failure.cancelled", diagnosticCode: "process.cancelled", recovery: nil))
+        }
+        return await run(request)
+    }
 }

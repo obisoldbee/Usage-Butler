@@ -6,6 +6,12 @@ enum QuotaAlertKind: String {
 }
 
 enum QuotaAlertMessage {
+    struct Row {
+        let name: String
+        let detail: String
+        let event: QuotaAlertReceipt.Event?
+    }
+
     static func make(_ kind: QuotaAlertKind, _ statuses: [QuotaMetricStatus],
                      data: ProviderQuotaData) -> QuotaAlertPayload {
         let metrics = Dictionary(data.products.flatMap(\.metrics).map {
@@ -14,7 +20,7 @@ enum QuotaAlertMessage {
         let provider = switch data.providerID {
         case .grokBot: "Grok"; case .openAI: "OpenAI"; case .miniMax: "MiniMax"; case .ark: "火山方舟"
         }
-        let rows = statuses.map { s -> (String, String) in
+        let rows = statuses.map { s -> Row in
             let m = metrics[s.metricKey]
             let name = title(s, metric: m)
             var facts: [String] = []
@@ -24,21 +30,64 @@ enum QuotaAlertMessage {
                     let left = count.sourceDirection == .used ? total - count.sourceValue : count.sourceValue
                     facts.append("剩余 \(left) 次")
                 } else if let m, let left = QuotaWindowObservation.remaining(m.value) {
-                    facts.append("剩余 \(left.formatted(.number.precision(.fractionLength(0...1))))%")
+                    facts.append(remainingText(left))
                 } else { facts.append(s.usageSummary) }
             }
+            var event: QuotaAlertReceipt.Event?
             if let date = m?.window?.endsAt ?? s.resetAt {
-                let action = m?.window?.timeEvent?.kind == .refresh ? "下次刷新" : m == nil ? "到期" : "下次重置"
-                let f = DateFormatter(); f.locale = Locale(identifier: "zh_CN"); f.dateFormat = "M 月 d 日 HH:mm"
-                facts.append("\(action) \(f.string(from: date))")
+                let action: QuotaAlertReceipt.Event.Action =
+                    m?.window?.timeEvent?.kind == .refresh ? .refresh : m == nil ? .expiry : .reset
+                // Only attach a local, recognized product/window label for combined alerts.
+                let known = ["codex", "codex-bengalfox", "codex-spark", "general", "video", "agent-plan",
+                             "coding-plan", "agentplan", "codingplan", "grok"]
+                let product = m?.id.sourceIdentity.sourceProductID.lowercased().replacingOccurrences(of: "_", with: "-")
+                let identified = product.map { known.contains($0) } == true || s.providerID == .miniMax || s.providerID == .grokBot
+                let credit = s.providerID == .openAI && m == nil && s.productLabel == "OpenAI 重置权益"
+                event = .init(action: action, at: date, metric: statuses.count > 1 && ((identified && m != nil) || credit) ? name : nil)
+                facts.append(eventText(action.rawValue, at: date))
             }
-            return (name, facts.joined(separator: " · "))
+            return Row(name: name, detail: facts.joined(separator: " · "), event: event)
+        }
+        return make(kind, rows: rows, provider: provider)
+    }
+
+    static func make(_ kind: QuotaAlertKind, rows: [Row], provider: String) -> QuotaAlertPayload {
+        let events = rows.enumerated().compactMap { index, row -> QuotaAlertReceipt.Event? in
+            guard var event = row.event else { return nil }
+            if rows.count > 1, event.metric == nil { event.metric = "第 \(index + 1) 项" }
+            return event
         }
         if let row = rows.first, rows.count == 1 {
-            return .init(title: row.0 + kind.rawValue, bodyLines: row.1.isEmpty ? [] : [row.1])
+            return .init(title: row.name + kind.rawValue, bodyLines: row.detail.isEmpty ? [] : [row.detail], events: events)
         }
         return .init(title: "\(provider) \(rows.count) 项额度\(kind.rawValue)",
-                     bodyLines: rows.map { "\($0.0) · \($0.1)" })
+                     bodyLines: rows.map { "\($0.name) · \($0.detail)" }, events: events)
+    }
+
+    static func antigravityRow(
+        group: String, window: AntigravityQuotaSnapshot.Window, remaining: Decimal, nextReset: Date
+    ) -> Row {
+        let model = switch group {
+        case "Gemini Models": "Gemini"
+        case "Claude and GPT models": "Claude 和 GPT"
+        default: group
+        }
+        let period = window == .weekly ? "周额度" : "5 小时额度"
+        return Row(name: "Antigravity \(model) \(period)",
+                   detail: remainingText(remaining) + " · " + eventText("下次重置", at: nextReset),
+                   event: .init(action: .reset, at: nextReset,
+                                metric: ["Gemini Models", "Claude and GPT models"].contains(group) ? "\(model) \(period)" : nil))
+    }
+
+    private static func remainingText(_ left: Decimal) -> String {
+        "剩余 \(left.formatted(.number.precision(.fractionLength(0...1))))%"
+    }
+
+    private static func eventText(_ action: String, at date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M 月 d 日 HH:mm"
+        return "\(action) \(formatter.string(from: date))"
     }
 
     private static func title(_ s: QuotaMetricStatus, metric m: QuotaMetric?) -> String {

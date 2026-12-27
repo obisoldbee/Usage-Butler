@@ -5,7 +5,10 @@ public struct QuotaAlertPayload: Equatable, Sendable {
     public let title: String
     public let bodyLines: [String]
 
-    public init(title: String, bodyLines: [String]) {
+    let events: [QuotaAlertReceipt.Event]
+
+    public init(title: String, bodyLines: [String], events: [QuotaAlertReceipt.Event] = []) {
+        self.events = events
         self.title = title
         self.bodyLines = bodyLines
     }
@@ -23,7 +26,20 @@ public protocol QuotaAlertNotifier: Actor {
     func deliver(_ payload: QuotaAlertPayload, retryAllowed: @escaping @Sendable () async -> Bool) async -> QuotaAlertAttempt
 }
 
+/// A configurable channel must bind the accepted destination through the
+/// final launch check. System notifications have no such destination.
+public protocol AddressedQuotaAlertNotifier: QuotaAlertNotifier {
+    func deliver(_ payload: QuotaAlertPayload, destination: String?,
+                 beforeLaunch: (@Sendable () async -> Bool)?,
+                 rejected: (@Sendable () async -> Void)?,
+                 retryAllowed: @escaping @Sendable () async -> Bool) async -> QuotaAlertAttempt
+}
+
 public struct QuotaAlertAttempt: Sendable {
+    /// Scoped to an original notification. A channel signals at actual handoff,
+    /// independently of when its completion callback or retry finishes.
+    @TaskLocal public static var didStart: (@Sendable () -> Void)?
+
     public let result: Result<Void, ProviderFailure>
     public let count: Int
     public init(_ result: Result<Void, ProviderFailure>, count: Int = 1) { self.result = result; self.count = count }

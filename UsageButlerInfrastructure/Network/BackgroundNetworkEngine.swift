@@ -38,9 +38,13 @@ public actor BackgroundNetworkEngine {
     init(store: NetworkHistoryStore, collector: ProcessNetworkCollector, query: NetworkHistoryQuery, executableSHA256: String) {
         self.store = store; self.collector = collector; self.query = query; self.executableSHA256 = executableSHA256
     }
-    public func start() async {
+    public func start(resumeAuthorized: Bool) async {
         guard !stopped else { return }
-        await collector.setEnabled(await store.collectionIsDesired())
+        let desired = await store.collectionIsDesired()
+        guard !stopped else { return }
+        // The collector starts disabled. Do not override a concurrent explicit
+        // enable if the app has already contacted the newly launched agent.
+        if resumeAuthorized && desired { await collector.setEnabled(true) }
         guard !stopped else { return }
         timer = Task { [weak self] in
             while !Task.isCancelled {

@@ -115,6 +115,17 @@ final class LarkCLIQuotaAlertNotifierTests: XCTestCase {
         XCTAssertEqual(request.limits.lineLimit, 400)
     }
 
+    func testWakeupFollowupRefusesDestinationChangeAndRetriesOnlyExplicitRejection() async {
+        let (notifier, client) = await makeNotifier(result: successOutput(#"{"ok":false}"#))
+        let changed = await notifier.deliver(payload, destination: "oc_old") { true }
+        XCTAssertEqual(changed.count, 0)
+        let attempt = await notifier.deliver(payload, destination: "oc_test_chat") { true }
+        XCTAssertEqual(attempt.count, 2)
+        let commands = await client.requests
+        XCTAssertEqual(commands.count, 2)
+        XCTAssertEqual(commands.first, commands.last)
+    }
+
     func testExitZeroWithOkTrueSucceeds() async {
         let (notifier, _) = await makeNotifier(result: successOutput(#"{"ok":true}"#))
 
@@ -138,6 +149,27 @@ final class LarkCLIQuotaAlertNotifierTests: XCTestCase {
         XCTAssertEqual(failure.userMessageKey, "quota.alert.lark.delivery_rejected")
         XCTAssertEqual(failure.diagnosticCode, "quotaAlert.lark.ok_false")
         XCTAssertEqual(failure.recovery, .retry)
+    }
+
+    private actor PermissionSequence {
+        var remaining: [Bool]
+        init(_ values: [Bool]) { remaining = values }
+        func next() -> Bool { remaining.isEmpty ? false : remaining.removeFirst() }
+    }
+
+    func testFollowupCountTracksFinalPermissionIncludingCancelledRetry() async {
+        for (plan, expected) in [([true, false], 0), ([true, true, true, false], 1), ([true, true, true, true], 2)] {
+            let (notifier, client) = await makeNotifier(result: successOutput(#"{"ok":false}"#))
+            let permission = PermissionSequence(plan)
+            let attempt = await notifier.deliver(payload, destination: "oc_test_chat") { await permission.next() }
+            let actual = await client.requests.count
+            print("followup final permission handoffs=\(actual) recorded=\(attempt.count)")
+            XCTAssertEqual(actual, expected)
+            XCTAssertEqual(attempt.count, actual)
+            if expected > 0, case let .failure(failure) = attempt.result {
+                XCTAssertEqual(failure.diagnosticCode, "quotaAlert.lark.ok_false")
+            }
+        }
     }
 
     func testOnlyExplicitRejectionRetriesOnceWithUnchangedTarget() async {

@@ -21,12 +21,14 @@ public enum MenuPage: String, CaseIterable, Identifiable {
 
 public enum SettingsPage: String, CaseIterable, Identifiable {
     case general
+    case wakeup
     case network
 
     public var id: String { rawValue }
     public var title: String {
         switch self {
         case .general: String(localized: "通用与额度")
+        case .wakeup: String(localized: "自动唤醒")
         case .network: String(localized: "网络")
         }
     }
@@ -254,6 +256,7 @@ public final class MenuPanelViewModel: ObservableObject {
             onNetworkPageVisibilityChanged?(selectedPage == .network)
         }
     }
+    @Published public var isPanelVisible = false
     @Published public var memoryRange: MemoryRange = .oneMinute
     @Published public var settingsPage: SettingsPage = .general
     /// Trend window on the network page; defaults to 1 h per PRD NET-02.
@@ -913,6 +916,7 @@ public final class MenuPanelViewModel: ObservableObject {
 
 public enum CacheClearFeedback: Equatable, Sendable {
     case completed
+    case sources([String: QuotaCacheClearStatus])
     #if USAGE_BUTLER_FIXTURES
     case offlineFixture
     #endif

@@ -11,7 +11,7 @@ struct BackgroundHistorySettingsView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Toggle("主程序退出后继续记录应用流量", isOn: Binding(
                     get: { model.desired }, set: { model.setEnabled($0) }))
-                    .disabled(model.changing || model.onEnabled == nil)
+                    .disabled(model.changing || model.onEnabled == nil || (!model.collectionEnabled && !model.desired))
                     .accessibilityIdentifier("settings.history.enabled")
                 Text(model.serviceTitle).font(.callout).accessibilityIdentifier("settings.history.status")
                 Text("历史持续保留，不按天数自动删除。停止后台会保留已有记录。")
@@ -25,7 +25,7 @@ struct BackgroundHistorySettingsView: View {
                         Button("打开系统后台项目设置") { model.onOpenApproval?() }
                             .accessibilityIdentifier("settings.history.approval")
                     } else {
-                        Button("刷新后台状态") { model.refreshService() }.disabled(model.changing)
+                        Button(model.desired && model.collectionEnabled && model.registration != "enabled" ? "手动启用后台" : "刷新后台状态") { model.refreshService() }.disabled(model.changing)
                     }
                 }
                 Divider()

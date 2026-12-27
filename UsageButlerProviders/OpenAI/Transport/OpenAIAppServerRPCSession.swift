@@ -33,14 +33,15 @@ private enum OpenAIAppServerRequestKind: Sendable {
 
 private enum OpenAIParsedRPCEnvelope: Sendable {
     case notification
-    case result(id: Int64, payload: Data)
-    case error(id: Int64, code: Int)
+    case result(Data)
+    case error(code: Int)
 }
 
 enum OpenAIRPCEnvelopeError: Error, Equatable, Sendable {
     case invalidJSON
     case invalidEnvelope
     case invalidResponseID
+    case unknownResponseID
     case invalidResult
 }
 
@@ -49,7 +50,6 @@ actor OpenAIAppServerRPCSession {
     private let sleeper: any OpenAITransportSleeper
 
     private var nextRequestID: Int64 = 1
-    private var pendingRequestIDs: [Int64: OpenAIAppServerRequestPhase] = [:]
     private var activeTimeout: (token: UUID, task: Task<Void, Never>)?
     private var initialized = false
     private var terminalFailure: ProviderFailure?
@@ -131,10 +131,6 @@ actor OpenAIAppServerRPCSession {
         initialized && terminalFailure == nil
     }
 
-    func pendingRequestIDsForTesting() -> [Int64] {
-        pendingRequestIDs.keys.sorted()
-    }
-
     func shutdown() async {
         guard terminalFailure?.code != .shutdown else { return }
         await invalidate(with: OpenAITransportFailure.shutdown())
@@ -192,10 +188,8 @@ actor OpenAIAppServerRPCSession {
             return .failure(failure)
         }
 
-        pendingRequestIDs[requestID] = phase
         switch await process.writeLine(request) {
         case let .failure(error):
-            pendingRequestIDs.removeValue(forKey: requestID)
             let failure = terminalFailure ?? OpenAITransportFailure.process(error, phase: phase)
             if terminalFailure == nil { await invalidate(with: failure) }
             return .failure(failure)
@@ -206,7 +200,6 @@ actor OpenAIAppServerRPCSession {
         while true {
             let lineResult = await process.nextLine()
             guard terminalFailure == nil else {
-                pendingRequestIDs.removeValue(forKey: requestID)
                 return .failure(terminalFailure ?? OpenAITransportFailure.protocolFailure(
                     diagnosticCode: "openai.transport.\(phase.rawValue).terminal"
                 ))
@@ -217,7 +210,6 @@ actor OpenAIAppServerRPCSession {
             case let .success(value):
                 line = value
             case let .failure(error):
-                pendingRequestIDs.removeValue(forKey: requestID)
                 let failure = OpenAITransportFailure.process(error, phase: phase)
                 await invalidate(with: failure)
                 return .failure(failure)
@@ -225,14 +217,12 @@ actor OpenAIAppServerRPCSession {
 
             let envelope: OpenAIParsedRPCEnvelope
             do {
-                envelope = try Self.parseEnvelope(line)
+                envelope = try Self.parseEnvelope(line, expecting: requestID)
             } catch let error as OpenAIRPCEnvelopeError {
-                pendingRequestIDs.removeValue(forKey: requestID)
                 let failure = OpenAITransportFailure.envelope(error, phase: phase)
                 await invalidate(with: failure)
                 return .failure(failure)
             } catch {
-                pendingRequestIDs.removeValue(forKey: requestID)
                 let failure = OpenAITransportFailure.protocolFailure(
                     diagnosticCode: "openai.transport.\(phase.rawValue).invalid_json"
                 )
@@ -243,26 +233,16 @@ actor OpenAIAppServerRPCSession {
             switch envelope {
             case .notification:
                 continue
-            case let .result(responseID, payload):
-                guard pendingRequestIDs[responseID] != nil, responseID == requestID else {
-                    let failure = OpenAITransportFailure.protocolFailure(
-                        diagnosticCode: "openai.transport.\(phase.rawValue).unknown_response_id"
-                    )
-                    await invalidate(with: failure)
-                    return .failure(failure)
-                }
-                pendingRequestIDs.removeValue(forKey: responseID)
+            case let .result(payload):
                 return .success(payload)
-            case let .error(responseID, code):
-                guard pendingRequestIDs[responseID] != nil, responseID == requestID else {
-                    let failure = OpenAITransportFailure.protocolFailure(
-                        diagnosticCode: "openai.transport.\(phase.rawValue).unknown_response_id"
-                    )
+            case let .error(code):
+                let failure = OpenAITransportFailure.rpc(code: code, phase: phase)
+                // End a failed quota read here. The scheduler controls the next
+                // attempt, which starts with a new handshake.
+                if phase == .rateLimitsRead && code == -32603 {
                     await invalidate(with: failure)
-                    return .failure(failure)
                 }
-                pendingRequestIDs.removeValue(forKey: responseID)
-                return .failure(OpenAITransportFailure.rpc(code: code, phase: phase))
+                return .failure(failure)
             }
         }
     }
@@ -310,7 +290,6 @@ actor OpenAIAppServerRPCSession {
         guard terminalFailure == nil else { return }
         terminalFailure = failure
         initialized = false
-        pendingRequestIDs.removeAll()
         endTimeout()
         await process.close()
     }
@@ -350,7 +329,7 @@ actor OpenAIAppServerRPCSession {
         )
     }
 
-    private static func parseEnvelope(_ line: Data) throws -> OpenAIParsedRPCEnvelope {
+    private static func parseEnvelope(_ line: Data, expecting requestID: Int64) throws -> OpenAIParsedRPCEnvelope {
         let value: Any
         do {
             value = try JSONSerialization.jsonObject(with: line)
@@ -371,6 +350,8 @@ actor OpenAIAppServerRPCSession {
         guard let responseID = integer(from: object["id"]) else {
             throw OpenAIRPCEnvelopeError.invalidResponseID
         }
+        // The transport serializes reads. Only this request can own a response.
+        guard responseID == requestID else { throw OpenAIRPCEnvelopeError.unknownResponseID }
         let result = object["result"]
         let error = object["error"]
         guard (result == nil) != (error == nil) else {
@@ -382,7 +363,7 @@ actor OpenAIAppServerRPCSession {
                 throw OpenAIRPCEnvelopeError.invalidResult
             }
             let payload = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
-            return .result(id: responseID, payload: payload)
+            return .result(payload)
         }
 
         guard let errorObject = error as? [String: Any],
@@ -391,7 +372,7 @@ actor OpenAIAppServerRPCSession {
               errorCode <= Int64(Int.max) else {
             throw OpenAIRPCEnvelopeError.invalidEnvelope
         }
-        return .error(id: responseID, code: Int(errorCode))
+        return .error(code: Int(errorCode))
     }
 
     private static func integer(from value: Any?) -> Int64? {
@@ -459,6 +440,7 @@ enum OpenAITransportFailure {
         case .invalidJSON: "invalid_json"
         case .invalidEnvelope: "invalid_envelope"
         case .invalidResponseID: "invalid_response_id"
+        case .unknownResponseID: "unknown_response_id"
         case .invalidResult: "invalid_result"
         }
         return protocolFailure(

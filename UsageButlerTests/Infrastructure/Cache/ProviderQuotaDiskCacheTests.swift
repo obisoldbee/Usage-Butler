@@ -372,6 +372,31 @@ final class ProviderQuotaDiskCacheTests: XCTestCase {
         )
     }
 
+    func testMixedClearFailureRetainsOnlyFailedProviderOnReopen() async throws {
+        let support = try TemporaryApplicationSupport()
+        let cache = try makeCache(in: support)
+        let original = quotaData(providerID: .miniMax)
+        _ = await cache.save(original)
+        _ = await cache.save(quotaData(providerID: .openAI))
+        let file = cacheFile(in: support, providerID: .miniMax)
+        // The cache refuses to unlink a file whose mode is not private.
+        XCTAssertEqual(Darwin.chmod(file.path, mode_t(0o644)), 0)
+        guard case .failure(let error) = await cache.clear(providerID: .miniMax) else {
+            return XCTFail("expected per-source refusal")
+        }
+        XCTAssertEqual(error.code, .permissionDenied)
+        let success = await cache.clear(providerID: .openAI)
+        XCTAssertEqual(success, .success(clearedAt: fixedNow, removedEntry: true))
+        await cache.shutdown()
+        XCTAssertEqual(Darwin.chmod(file.path, mode_t(0o600)), 0)
+        let reopened = try makeCache(in: support)
+        let removed = await reopened.load(providerID: .openAI)
+        let retained = await reopened.load(providerID: .miniMax)
+        XCTAssertEqual(removed, .miss)
+        XCTAssertEqual(try unwrapHit(retained), original)
+        print("mixed cache reopen: OpenAI=\(removed) MiniMax retained after \(error.diagnosticCode)")
+    }
+
     func testClearRejectsSymlinkAndPreservesExternalTarget() async throws {
         let support = try TemporaryApplicationSupport()
         let cache = try makeCache(in: support)

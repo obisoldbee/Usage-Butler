@@ -128,7 +128,18 @@ public enum QuotaExhaustionEvaluator {
 
         for entitlement in data.resetEntitlements {
             guard case .fresh = entitlement.state.freshness else { continue }
-            let expiry = earliestExpiry(of: entitlement.details)
+            let isCredit = data.providerID == .openAI &&
+                entitlement.provenance.sourceIdentity.sourceBucketID == "rateLimitResetCredits"
+            let expiry: Date?
+            if isCredit {
+                guard entitlement.provenance.providerSource == data.source,
+                      entitlement.provenance.fetchedAt == data.fetchedAt, entitlement.availableCount > 0 else { continue }
+                expiry = entitlement.details?.compactMap { detail -> Date? in
+                    guard detail.status.caseInsensitiveCompare("available") == .orderedSame,
+                          !detail.sourceID.isEmpty, let date = detail.expiresAt, date > data.fetchedAt else { return nil }
+                    return date
+                }.min()
+            } else { expiry = earliestExpiry(of: entitlement.details) }
             statuses.append(
                 QuotaMetricStatus(
                     providerID: data.providerID,
@@ -136,7 +147,7 @@ public enum QuotaExhaustionEvaluator {
                         for: entitlement.provenance.sourceIdentity,
                         prefix: "entitlement"
                     ),
-                    productLabel: entitlement.details?.first?.title
+                    productLabel: isCredit ? "OpenAI 重置权益" : entitlement.details?.first?.title
                         ?? nonEmpty(entitlement.provenance.sourceIdentity.sourceProductID)
                         ?? "重置权益",
                     windowLabel: nil,

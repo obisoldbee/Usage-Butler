@@ -74,7 +74,13 @@ public actor SystemQuotaAlertNotifier: QuotaAlertNotifier {
             trigger: nil
         )
         do {
-            try await center.add(request)
+            try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
+                center.add(request) { error in
+                    if let error { completion.resume(throwing: error) }
+                    else { completion.resume() }
+                }
+                QuotaAlertAttempt.didStart?()
+            }
             return .success(())
         } catch {
             return .failure(Self.deliveryFailed)

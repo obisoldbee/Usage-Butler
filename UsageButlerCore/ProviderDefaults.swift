@@ -9,6 +9,13 @@ public enum ProviderDefaults {
 /// (`UserDefaultsNetworkSettingsStore` in Infrastructure) and the settings UI
 /// both reference these constants so the key strings exist exactly once.
 public enum NetworkPreferenceKey {
+    public static let backgroundEnabled = "network.backgroundHistory.enabled"
+
+    /// An old history database cannot grant permission to start collecting.
+    public static func allowsBackgroundCollection(_ defaults: UserDefaults?) -> Bool {
+        defaults?.object(forKey: collectionEnabled) as? Bool == true &&
+            defaults?.object(forKey: backgroundEnabled) as? Bool == true
+    }
     public static let collectionEnabled = "usageButler.network.v1.collectionEnabled"
     public static let retention = "usageButler.network.v1.historyRetention"
     public static let uploadAlertThresholdBytes = "usageButler.network.v1.uploadAlertThresholdBytes"

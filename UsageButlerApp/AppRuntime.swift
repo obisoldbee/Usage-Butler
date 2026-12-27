@@ -29,6 +29,7 @@ final class AppRuntime: ObservableObject {
     let menuModel: MenuPanelViewModel
     let launchMode: RuntimeLaunchMode
     private(set) var antigravityRefresh: AntigravityQuotaRefresh?
+    private(set) var wakeup: WakeupCoordinator?
     var panelController: PanelPresentationController?
     lazy var settingsPresentation = SettingsPresentationBridge(report: { [weak self] issue in
         self?.menuModel.updateSettingsOpeningIssue(issue)
@@ -169,14 +170,15 @@ final class AppRuntime: ObservableObject {
             backgroundNetwork = BackgroundNetworkController.constructForRuntime(model: menuModel.backgroundNetwork,
                 process: menuModel.processNetwork, defaults: defaults)
         } else { backgroundNetwork = nil }
-        if composition != nil {
-            let query = AntigravityQuotaQuery()
+        if let composition {
+            let query = composition.agy
             antigravityRefresh = AntigravityQuotaRefresh(
                 defaults: defaults,
                 clock: SystemClockPort(),
                 frequency: globalRefreshFrequency,
                 query: { try await query.refresh() }
             )
+            configureWakeup(composition)
         }
         configureMenuActions()
         menuModel.updateGlobalShortcutText(
@@ -310,10 +312,58 @@ final class AppRuntime: ObservableObject {
         )
     }
 
+    private func configureWakeup(_ runtime: ProductionRuntimeComposition) {
+        let home = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let cli = runtime.wakeupCLI
+        let box = SendableUserDefaults(defaults: defaults)
+        let runners = Dictionary(uniqueKeysWithValues: ResetAutoWakeupTarget.allCases.map {
+            ($0, cli as any QuotaResetWakeupRunner)
+        })
+        wakeup = WakeupCoordinator(defaults: defaults,
+            ledgerURL: home.appendingPathComponent("Usage-Butler/wakeup/cycles-v1.json"),
+            runners: runners, load: { await cli.catalog() }, codexOnly: { await cli.codexCatalog() },
+            current: { [weak self] in await self?.wakeupReading($0) },
+            notify: { _, _ in .unsent },
+            guardedNotify: { [notifier = runtime.larkNotifier] payload, destination, permitted in
+                guard let notifier else { return .unavailable }
+                return await notifier.deliverFollowup(payload, to: destination, permission: permitted) {
+                    (box.defaults.object(forKey: ProviderPreferenceKey.quotaAlertsEnabled) as? Bool ?? true)
+                        && WakeupPreferences.load(box.defaults).enabled
+                }
+            }, guardedRefresh: { [weak self] target, permitted in
+                await self?.wakeupReading(target, permitted: permitted)
+            }, journal: runtime.diagnosticJournal)
+    }
+
+    private func wakeupReading(
+        _ target: ResetAutoWakeupTarget, permitted: WakeupCoordinator.ReadPermit? = nil
+    ) async -> WakeupReading? {
+        guard !isShuttingDown, let composition else { return nil }
+        switch target {
+        case .antigravityGemini, .antigravityClaudeGPT:
+            guard let cadence = antigravityRefresh, cadence.isEnabled else { return nil }
+            let value: AntigravityQuotaSnapshot?
+            if let permitted {
+                value = await cadence.recheckAfterWakeup(for: target) { data in
+                    permitted(data.map { WakeupReading($0, for: target) })
+                }
+            } else { value = cadence.currentLiveSnapshot }
+            guard cadence.isEnabled, cadence.feedback == nil, let value else { return nil }
+            return WakeupReading(value, for: target)
+        case .openAICodex, .miniMaxGeneral:
+            guard let controller = composition.controllers[target == .openAICodex ? .openAI : .miniMax] else { return nil }
+            let value: ProviderQuotaData?
+            if let permitted {
+                value = await controller.recheckAfterWakeup { data in
+                    permitted(data.map { WakeupReading($0, for: target) })
+                }
+            } else { value = await controller.currentWakeupData() }
+            return value.map { WakeupReading($0, for: target) }
+        }
+    }
+
     private func startProductionRuntime() async {
         guard let composition, !isShuttingDown else { return }
-        antigravityRefresh?.start()
-
         for controller in composition.controllers.values {
             let task = Task { @MainActor [weak self, controller] in
                 let projections = await controller.projections()
@@ -325,24 +375,28 @@ final class AppRuntime: ObservableObject {
             observationTasks.append(task)
         }
 
-        // Quota-exhaustion alerts observe the same projection fan-out as the
-        // UI; the service deduplicates snapshots by `lastGood.fetchedAt`.
         if let quotaAlertService = composition.quotaAlertService {
+            if let wakeup {
+                antigravityRefresh?.monitorWakeup(wakeup)
+                for controller in composition.controllers.values { await controller.monitorWakeup(wakeup) }
+                let box = SendableUserDefaults(defaults: defaults)
+                await quotaAlertService.attachWakeup(wakeup, preferences: { WakeupPreferences.load(box.defaults) }) {
+                    LarkQuotaAlertConfiguration.validatedChatID(
+                        box.defaults.string(forKey: ProviderPreferenceKey.larkQuotaAlertChatID))
+                }
+            }
             observationTasks.append(
                 Task { await quotaAlertService.prepare() }
             )
+            // UI streams may coalesce; alert evidence must not. Each read
+            // owner stamps and orders its own commits before yielding the UI.
+            antigravityRefresh?.monitorAlerts(await quotaAlertService.makeFeed())
             for controller in composition.controllers.values {
-                observationTasks.append(
-                    Task {
-                        let projections = await controller.projections()
-                        for await projection in projections {
-                            guard !Task.isCancelled else { return }
-                            await quotaAlertService.receive(projection)
-                        }
-                    }
-                )
+                await controller.monitorAlerts(quotaAlertService.makeFeed())
             }
         }
+
+        antigravityRefresh?.start()
 
         let memoryController = composition.memoryController
         let memoryTask = Task { @MainActor [weak self, memoryController] in
@@ -614,6 +668,11 @@ final class AppRuntime: ObservableObject {
         let outcome: ProviderIntentOutcome
         switch request {
         case .start:
+            if providerID == .openAI || providerID == .miniMax {
+                // Starting login revokes outstanding work. Only a changed source
+                // scope on a committed read can establish a different account.
+                wakeup?.invalidate(providerID)
+            }
             outcome = await controller.send(.login)
         case .cancel:
             outcome = await controller.send(.cancelLogin)
@@ -658,7 +717,7 @@ final class AppRuntime: ObservableObject {
                 return .disabled
             case .unsupportedLogin:
                 return .unsupported
-            case .alreadyStarted, .notStarted, .shuttingDown, .stopped:
+            case .alreadyStarted, .notStarted, .shuttingDown, .stopped, .cacheClearFailed:
                 return .failed
             }
         }
@@ -714,26 +773,23 @@ final class AppRuntime: ObservableObject {
         }
         guard !isShuttingDown else { return .failed }
 
-        let controllers = Array(composition.controllers.values)
-        let accepted = await withTaskGroup(of: Bool.self) { group in
-            for controller in controllers {
-                group.addTask {
-                    switch await controller.send(.clearCache) {
-                    case .completed, .joined, .deferred:
-                        return true
-                    case .cancelled, .rejected, .shutdown:
-                        return false
-                    }
+        wakeup?.invalidate()
+        let alerts = composition.quotaAlertService
+        var results = [String: QuotaCacheClearStatus]()
+        if let antigravityRefresh { results["Antigravity"] = await antigravityRefresh.clear() }
+        await withTaskGroup(of: (String, QuotaCacheClearStatus).self) { group in
+            for (id, controller) in composition.controllers {
+                let name = switch id {
+                case .openAI: "OpenAI"
+                case .miniMax: "MiniMax"
+                case .grokBot: "Grok"
+                case .ark: "方舟"
                 }
+                group.addTask { (name, await controller.clearQuotaCache(alerts: alerts)) }
             }
-            var allAccepted = true
-            for await result in group {
-                allAccepted = allAccepted && result
-            }
-            return allAccepted
+            for await (name, result) in group { results[name] = result }
         }
-        if accepted { antigravityRefresh?.clear() }
-        return accepted ? .completed : .failed
+        return results.isEmpty ? .failed : .sources(results)
     }
 
     private func loadSafeDiagnostics() async -> SafeDiagnosticsLoadResult {
@@ -755,6 +811,7 @@ final class AppRuntime: ObservableObject {
         }
 
         let journal = await composition.diagnosticJournal.snapshot()
+        wakeup?.updateDiagnostics(from: journal.events)
         var snapshots: [SafeProviderDiagnostic] = []
         snapshots.reserveCapacity(adapters.count)
         for adapter in adapters {
@@ -793,6 +850,7 @@ final class AppRuntime: ObservableObject {
     func setPanelVisible(_ visible: Bool) {
         guard visible != isPanelVisible else { return }
         isPanelVisible = visible
+        menuModel.isPanelVisible = visible
         refreshMemorySamplingPolicy()
         refreshNetworkPublishPolicy()
     }
@@ -833,7 +891,7 @@ final class AppRuntime: ObservableObject {
     /// would begin a session from the settings it loaded earlier.
     #if DEBUG
     func debugQuiesceNetworkCollection() async -> String {
-        await backgroundNetwork?.setEnabled(false)
+        await backgroundNetwork?.setCollectionEnabled(false)
         guard let collector = composition?.networkCollector else { return "no-collector" }
         await collector.setCollectionEnabled(false)
         await collector.stop()
@@ -855,7 +913,7 @@ final class AppRuntime: ObservableObject {
         let g = networkIntentGeneration
         // Both actors accept the latest intent before any persistence drain.
         async let interfaceChange: Void = collector.applyCollectionIntent(enabled, revision: g)
-        await backgroundNetwork?.setEnabled(enabled)
+        await backgroundNetwork?.setCollectionEnabled(enabled)
         await interfaceChange
         guard g == networkIntentGeneration else { return }
     }
@@ -979,6 +1037,7 @@ final class AppRuntime: ObservableObject {
         refreshPolicyUpdateTask?.cancel()
         lifecycleRefreshTask?.cancel()
         freshnessTickTask?.cancel()
+        await wakeup?.shutdown()
         await antigravityRefresh?.shutdown()
         await backgroundNetwork?.disconnect()
         await validationNetworkCollector?.shutdown()

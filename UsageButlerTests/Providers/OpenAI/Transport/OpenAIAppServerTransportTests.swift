@@ -307,6 +307,37 @@ final class OpenAIAppServerTransportTests: XCTestCase {
         await transport.shutdown()
     }
 
+    func testInternalErrorRetiresOnlyTheFailedSessionUntilTheNextRead() async throws {
+        let failed = FakeOpenAIAppServerProcess(events: [
+            .line(#"{"id":1,"result":{}}"#),
+            .line(#"{"id":2,"result":{"account":{"type":"chatgpt","planType":"free"}}}"#),
+            .line(#"{"id":3,"error":{"code":-32603,"message":"private diagnostic"}}"#),
+            .failure(.closed) // A regression that reuses this child must fail without waiting.
+        ])
+        let recovered = FakeOpenAIAppServerProcess(events: [
+            .line(#"{"id":1,"result":{}}"#),
+            .line(#"{"id":2,"result":{"account":{"type":"chatgpt","planType":"pro"},"requiresOpenaiAuth":false}}"#),
+            .line(#"{"id":3,"result":{"rateLimitsByLimitId":{}}}"#)
+        ])
+        let factory = FakeOpenAIAppServerProcessFactory(processes: [failed, recovered])
+        let transport = makeTransport(factory: factory)
+        _ = try unwrapSuccess(await transport.readAccount())
+        let failure = try unwrapFailure(await transport.readRateLimits())
+        XCTAssertEqual(failure.diagnosticCode, "openai.transport.rate_limits.rpc_error.-32603")
+        XCTAssertFalse(String(describing: failure).contains("private diagnostic"))
+        let closes = await failed.closeCount()
+        XCTAssertEqual(closes, 1)
+        XCTAssertEqual(factory.makeCount(), 1, "The scheduler owns retries")
+
+        let payload = try unwrapSuccess(await transport.readAccount())
+        XCTAssertEqual(try OpenAIAppServerDecoder.decodeAccountRead(from: payload).account?.planType, "pro")
+        _ = try unwrapSuccess(await transport.readRateLimits())
+        let methods = try await recovered.sentMessages().map(\.method)
+        XCTAssertEqual(methods, ["initialize", "initialized", "account/read", "account/rateLimits/read"])
+        XCTAssertEqual(factory.makeCount(), 2)
+        await transport.shutdown()
+    }
+
     func testShutdownSealsTransportAndClosesOnlyItsInjectedOwnedProcess() async throws {
         let owned = FakeOpenAIAppServerProcess(events: [
             .line(#"{"id":1,"result":{}}"#),

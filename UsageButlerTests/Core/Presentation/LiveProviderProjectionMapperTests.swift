@@ -177,7 +177,8 @@ final class LiveProviderProjectionMapperTests: XCTestCase {
             now: fixedNow
         )
         let metric = try XCTUnwrap(projection.products.first?.metrics.first)
-        XCTAssertEqual(metric.title, "Full reset")
+        XCTAssertEqual(metric.title, "重置权益")
+        XCTAssertNil(metric.windowBadge)
         XCTAssertEqual(metric.value, .entitlement(availableCount: 3))
         XCTAssertEqual(
             metric.event,

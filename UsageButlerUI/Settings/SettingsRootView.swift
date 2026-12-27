@@ -7,6 +7,7 @@ public struct SettingsRootView: View {
     @ObservedObject private var model: MenuPanelViewModel
     private let onQuit: () -> Void
     private let antigravityRefresh: AntigravityQuotaRefresh?
+    private let wakeup: WakeupCoordinator?
 
     @AppStorage(ProviderPreferenceKey.globalRefreshSeconds)
     private var globalRefreshSeconds = 300
@@ -17,6 +18,10 @@ public struct SettingsRootView: View {
     @AppStorage(ProviderPreferenceKey.quotaAlertNotifiedCycles) private var quotaAlertData = Data()
     @AppStorage(QuotaDisplayMode.preferenceKey)
     private var storedQuotaDisplayMode = QuotaDisplayMode.source.rawValue
+    @AppStorage(ResetTimeDisplayMode.preferenceKey)
+    private var storedResetTimeDisplayMode = ResetTimeDisplayMode.officialDefault.rawValue
+    @AppStorage(RemainingTimeUnitStyle.preferenceKey)
+    private var storedRemainingTimeUnitStyle = RemainingTimeUnitStyle.chinese.rawValue
     @AppStorage(AntigravityQuotaRefresh.enabledKey) private var antigravityEnabled = false
     @State private var feedback: String?
     @State private var showingDiagnostics = false
@@ -24,10 +29,12 @@ public struct SettingsRootView: View {
     public init(
         model: MenuPanelViewModel,
         antigravityRefresh: AntigravityQuotaRefresh? = nil,
+        wakeup: WakeupCoordinator? = nil,
         onQuit: @escaping () -> Void
     ) {
         self.model = model
         self.antigravityRefresh = antigravityRefresh
+        self.wakeup = wakeup
         self.onQuit = onQuit
     }
 
@@ -40,7 +47,7 @@ public struct SettingsRootView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 260)
+            .frame(width: 360)
             .padding(16)
             .accessibilityIdentifier("settings.page")
             if model.isFixtureMode {
@@ -59,6 +66,12 @@ public struct SettingsRootView: View {
                         shortcutSection
                         providerSection
                         aboutSection
+                    case .wakeup:
+                        if let wakeup {
+                            WakeupSettingsView(model: wakeup)
+                        } else {
+                            Text("当前无法使用自动唤醒。").foregroundStyle(.secondary)
+                        }
                     case .network:
                         NetworkSettingsView(model: model)
                     }
@@ -141,14 +154,63 @@ public struct SettingsRootView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 270)
+                .frame(width: 270, alignment: .trailing)
                 .accessibilityIdentifier("settings.quotaDisplayMode")
             }
 
             Divider()
 
+            let resetTimeDisplayMode = ResetTimeDisplayMode.validated(
+                storedValue: storedResetTimeDisplayMode
+            )
+            let remainingTimeUnitStyle = RemainingTimeUnitStyle.validated(
+                storedValue: storedRemainingTimeUnitStyle
+            )
+
+            SettingsRow(
+                title: String(localized: "重置时间展示"),
+                subtitle: String(localized: "仅调整本地面板显示，默认保留各来源原有习惯")
+            ) {
+                Picker("重置时间展示", selection: Binding(
+                    get: { ResetTimeDisplayMode.validated(storedValue: storedResetTimeDisplayMode) },
+                    set: { storedResetTimeDisplayMode = $0.rawValue }
+                )) {
+                    ForEach(ResetTimeDisplayMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 270, alignment: .trailing)
+                .accessibilityIdentifier("settings.resetTimeDisplayMode")
+            }
+
+            Divider()
+
+            SettingsRow(
+                title: String(localized: "剩余时间单位"),
+                subtitle: remainingTimeUnitStyle.settingsSubtitle(for: resetTimeDisplayMode),
+                isDisabled: resetTimeDisplayMode.disablesRemainingTimeUnit
+            ) {
+                Picker("剩余时间单位", selection: Binding(
+                    get: { RemainingTimeUnitStyle.validated(storedValue: storedRemainingTimeUnitStyle) },
+                    set: { storedRemainingTimeUnitStyle = $0.rawValue }
+                )) {
+                    ForEach(RemainingTimeUnitStyle.allCases) { style in
+                        Text(style.title).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 270, alignment: .trailing)
+                .disabled(resetTimeDisplayMode.disablesRemainingTimeUnit)
+                .accessibilityIdentifier("settings.remainingTimeUnitStyle")
+            }
+
+            Divider()
+
             SettingsRow(title: String(localized: "额度刷新"), subtitle: nil) {
-                Text("只读取用量，不调用模型")
+                Text("查额只读取用量。自动唤醒和手动测试符合条件时才可能调用模型。")
                     .foregroundStyle(.secondary)
             }
 
@@ -161,12 +223,15 @@ public struct SettingsRootView: View {
                         switch await model.clearQuotaCache() {
                         case .completed:
                             feedback = String(localized: "已提交清除缓存请求")
+                        case let .sources(results):
+                            feedback = results.sorted { $0.key < $1.key }
+                                .map { $0.key + " " + $0.value.rawValue }.joined(separator: " · ")
                         #if USAGE_BUTLER_FIXTURES
                         case .offlineFixture:
                             feedback = String(localized: "本地 Fixture 没有用户额度缓存")
                         #endif
                         case .failed:
-                            feedback = String(localized: "无法清除额度缓存，已保留当前数据")
+                            feedback = String(localized: "未能确认清除结果，请检查各来源状态后重试")
                         }
                     }
                 }
@@ -225,8 +290,13 @@ public struct SettingsRootView: View {
                 ForEach(history) { receipt in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(receipt.title).font(.subheadline)
-                        Text(receipt.timestamp.formatted(date: .abbreviated, time: .shortened))
+                        Text("发生于 \(receipt.timestamp.formatted(date: .abbreviated, time: .shortened))")
                             .font(.caption).foregroundStyle(.secondary)
+                        ForEach(Array((receipt.events ?? []).enumerated()), id: \.offset) { _, event in
+                            let metric = event.metric.map { $0 + " · " } ?? ""
+                            Text("\(metric)\(event.action.rawValue) \(event.at.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption)
+                        }
                         ForEach(receipt.channels.keys.sorted(), id: \.self) { channel in
                             if let outcome = receipt.channels[channel] {
                                 let name = channel == "lark" ? "飞书" : "系统通知"
@@ -425,6 +495,7 @@ public struct SettingsRootView: View {
             Text(diagnosticsSummary)
                 .fixedSize(horizontal: false, vertical: true)
             ScrollView {
+                if let wakeup { WakeupDiagnostics(model: wakeup) }
                 diagnosticsContent
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -1100,15 +1171,18 @@ struct SettingsSection<Content: View>: View {
 struct SettingsRow<Trailing: View>: View {
     let title: String
     let subtitle: String?
+    let isDisabled: Bool
     @ViewBuilder let trailing: Trailing
 
     init(
         title: String,
         subtitle: String? = nil,
+        isDisabled: Bool = false,
         @ViewBuilder trailing: () -> Trailing
     ) {
         self.title = title
         self.subtitle = subtitle
+        self.isDisabled = isDisabled
         self.trailing = trailing()
     }
 
@@ -1116,6 +1190,7 @@ struct SettingsRow<Trailing: View>: View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
+                    .foregroundStyle(isDisabled ? .secondary : .primary)
                 if let subtitle {
                     Text(subtitle)
                         .font(.caption)
